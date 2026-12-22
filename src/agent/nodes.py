@@ -558,8 +558,8 @@ Workflow inside each Build turn:
   - NEVER delete or weaken existing test cases just to make tests pass.
 """
 
-DEFAULT_REVIEW_MAX_SCHEMA_CHARS = 60_000
-DEFAULT_REVIEW_MAX_TDML_CHARS = 30_000
+DEFAULT_REVIEW_MAX_SCHEMA_CHARS = 80_000
+DEFAULT_REVIEW_MAX_TDML_CHARS = 40_000
 
 CRITIC_SYSTEM_PROMPT = """You are a strict Apache Daffodil DFDL schema reviewer.
 Evaluate the schema files, TDML test suite, execution reports, and format specification
