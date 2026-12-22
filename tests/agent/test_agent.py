@@ -1328,3 +1328,62 @@ def test_cli_spec_sample_conflict_interactive_and_non_interactive(
     assert getattr(resumed[1], "resume", None) == {"action": "retry"}
     err = capsys.readouterr().err
     assert "Suspected spec-vs-sample conflict" in err
+
+
+def test_build_node_restricts_builtin_fs_tools_keeps_task_and_handles_model_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from deepagents import FilesystemMiddleware
+    from langchain_core.exceptions import ModelRefusalError
+    from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+    class _BindableFakeModel(FakeListChatModel):
+        def bind_tools(self, tools: Any, **kwargs: Any) -> "_BindableFakeModel":
+            return self
+
+    # 1. Verify real create_deep_agent wiring: keeps task + ls + read_file, strips write/edit/glob/grep/execute
+    real_agent_holder: list[Any] = []
+    orig_create = nodes_mod.create_deep_agent
+
+    def _spy_create(**kwargs: Any) -> Any:
+        mw = kwargs.get("middleware") or []
+        assert any(isinstance(m, FilesystemMiddleware) for m in mw)
+        agent = orig_create(**kwargs)
+        real_agent_holder.append(agent)
+        return agent
+
+    monkeypatch.setattr(nodes_mod, "create_deep_agent", _spy_create)
+    build_node = nodes_mod.make_build_node(
+        _BindableFakeModel(responses=["done"]),
+        DFDLKnowledgeBase([], []),
+    )
+    state = graph_mod.make_initial_state(spec_text="4-byte int", build_dir=tmp_path / "build" / "fs")
+    build_node(state)
+
+    main_tools = set(real_agent_holder[0].nodes["tools"].bound.tools_by_name.keys())
+    assert {"ls", "read_file", "task", "write_build_file", "patch_build_file"} <= main_tools
+    assert not ({"write_file", "edit_file", "glob", "grep", "execute"} & main_tools)
+
+    # Verify general-purpose subagent behind `task` also excludes write/edit/glob/grep/execute
+    task_tool = real_agent_holder[0].nodes["tools"].bound.tools_by_name["task"]
+    sub_tools: set[str] | None = None
+    for cell in task_tool.func.__closure__ or ():
+        val = cell.cell_contents
+        if isinstance(val, dict) and "general-purpose" in val:
+            sub_tools = set(val["general-purpose"].nodes["tools"].bound.tools_by_name.keys())
+            break
+    assert sub_tools is not None
+    assert {"ls", "read_file", "write_build_file", "patch_build_file"} <= sub_tools
+    assert not ({"write_file", "edit_file", "glob", "grep", "execute"} & sub_tools)
+
+    # 2. Verify ModelRefusalError is caught gracefully and recorded into error_history
+    class _RefusingAgent:
+        def invoke(self, payload: dict[str, Any]) -> dict[str, Any]:
+            raise ModelRefusalError("Blocked by safety filters")
+
+    monkeypatch.setattr(nodes_mod, "create_deep_agent", lambda **kw: _RefusingAgent())
+    out = build_node(state)
+    assert out["status"] == "running"
+    assert out["iteration"] == 1
+    assert any("ModelRefusalError" in item for item in out["error_history"])
+    assert "ModelRefusalError" in capsys.readouterr().err

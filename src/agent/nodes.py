@@ -17,9 +17,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import sys
 from typing import Any, Callable, Sequence
 
-from deepagents import create_deep_agent
+from deepagents import FilesystemMiddleware, create_deep_agent
+from langchain_core.exceptions import ModelRefusalError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool, StructuredTool
@@ -554,12 +556,27 @@ Workflow inside each Build turn:
     and inspect structured diagnostics (SDE, SDW, Parse/Unparse/Validation Errors, Left over data).
   - When a Schema Definition Error occurs, query `search_sde_antipatterns` to diagnose and fix it,
     then re-run `compile_and_test_dfdl` until compilation and TDML tests pass with zero warnings.
-  - If skills are mounted under `/skills/`, consult any relevant skill's SKILL.md before authoring.
+  - If skills are mounted under `/skills/`, consult any relevant skill's SKILL.md via `read_file` before authoring.
+  - Tool boundaries:
+    * Use `list_build_files`, `read_build_file`, `write_build_file`, and `patch_build_file` for all
+      schema (`.dfdl.xsd`) and TDML (`.tdml`) files inside `build_dir`.
+    * Use `list_reference_docs`, `search_reference_docs`, and `read_reference_doc` for reference specs.
+    * Built-in `ls` and `read_file` ONLY access virtual mounted `/skills/` files and offloaded large
+      tool outputs — NEVER search the host filesystem, root directory, or spawn subagents looking for
+      `.bin` sample capture directories (raw `--test-data-dir` captures are automatically smoke-tested
+      by the deterministic test harness after your turn).
   - NEVER delete or weaken existing test cases just to make tests pass.
 """
 
+_VIRTUAL_FS_SYSTEM_PROMPT = (
+    "Virtual filesystem tools (`ls`, `read_file`) ONLY access mounted `/skills/` documentation "
+    "and offloaded large tool outputs in virtual memory. They cannot access the host filesystem "
+    "or `build_dir`. Always use `list_build_files`, `read_build_file`, `write_build_file`, and "
+    "`patch_build_file` for DFDL schemas and TDML files."
+)
+
 DEFAULT_REVIEW_MAX_SCHEMA_CHARS = 80_000
-DEFAULT_REVIEW_MAX_TDML_CHARS = 40_000
+DEFAULT_REVIEW_MAX_TDML_CHARS = 120_000
 
 CRITIC_SYSTEM_PROMPT = """You are a strict Apache Daffodil DFDL schema reviewer.
 Evaluate the schema files, TDML test suite, execution reports, and format specification
@@ -918,6 +935,12 @@ def make_build_node(
             "model": model,
             "tools": tools,
             "system_prompt": BUILD_SYSTEM_PROMPT,
+            "middleware": [
+                FilesystemMiddleware(
+                    tools=["ls", "read_file"],
+                    system_prompt=_VIRTUAL_FS_SYSTEM_PROMPT,
+                )
+            ],
         }
         if skill_sources:
             agent_kwargs["skills"] = skill_sources
@@ -989,7 +1012,20 @@ def make_build_node(
         if skill_files:
             invoke_payload["files"] = skill_files
 
-        agent.invoke(invoke_payload)
+        error_history = list(state.get("error_history") or [])
+        try:
+            agent.invoke(invoke_payload)
+        except ModelRefusalError as exc:
+            snippet = str(exc).strip().splitlines()[0][:240]
+            print(
+                f"[warn] Build agent hit ModelRefusalError on iteration {iteration}: {snippet}",
+                file=sys.stderr,
+            )
+            error_history.append(
+                f"Iter {iteration}: ModelRefusalError ({snippet}). "
+                "Avoid broad filesystem-search wording; use only read_build_file, "
+                "patch_build_file, search_reference_docs, and compile_and_test_dfdl."
+            )
 
         result_update: dict[str, Any] = {
             "build_dir": str(build_dir),
@@ -999,6 +1035,7 @@ def make_build_node(
             "iteration": iteration,
             "status": "running",
             "human_guidance": None,
+            "error_history": error_history[-6:],
         }
         if previous_case_counts is not None:
             result_update["previous_case_counts"] = previous_case_counts
