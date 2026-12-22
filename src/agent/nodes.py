@@ -575,8 +575,8 @@ _VIRTUAL_FS_SYSTEM_PROMPT = (
     "`patch_build_file` for DFDL schemas and TDML files."
 )
 
-DEFAULT_REVIEW_MAX_SCHEMA_CHARS = 80_000
-DEFAULT_REVIEW_MAX_TDML_CHARS = 120_000
+DEFAULT_REVIEW_MAX_SCHEMA_CHARS = 120_000
+DEFAULT_REVIEW_MAX_TDML_CHARS = 180_000
 
 CRITIC_SYSTEM_PROMPT = """You are a strict Apache Daffodil DFDL schema reviewer.
 Evaluate the schema files, TDML test suite, execution reports, and format specification

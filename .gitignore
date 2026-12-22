@@ -82,3 +82,6 @@ specs/
 
 # Run specific configs
 tests/fixtures/
+
+# example
+example/build/
