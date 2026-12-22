@@ -41,7 +41,7 @@ class DocLimits(BaseModel):
     """Hard safety and context-budget limits for reference document ingestion."""
 
     max_file_bytes: int = 50 * 1024 * 1024  # 50 MB per file (supports large ICDs/PDFs)
-    max_files: int = 100  # max indexed files across all --docs-dir folders
+    max_files: int = 300  # max indexed files across all --docs-dir folders
     max_read_chars: int = 8_000  # max characters returned per read_reference_doc call
     max_pdf_pages_per_call: int = 5  # max PDF pages returned in a single page-range read
     max_total_extracted_bytes: int = 10 * 1024 * 1024  # 10 MB total extracted text cap

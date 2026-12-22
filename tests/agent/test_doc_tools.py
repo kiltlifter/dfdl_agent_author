@@ -15,7 +15,7 @@ from agent import doc_tools as dt_mod
 def test_default_limits_match_spec() -> None:
     limits = dt_mod.DocLimits()
     assert limits.max_file_bytes == 50 * 1024 * 1024
-    assert limits.max_files == 100
+    assert limits.max_files == 300
     assert limits.max_read_chars == 8_000
     assert limits.max_pdf_pages_per_call == 5
 

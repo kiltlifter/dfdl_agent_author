@@ -149,7 +149,7 @@ Prevents reward hacking by validating every agent-authored `.tdml` suite against
 | Limit | Default | Purpose |
 | :--- | :--- | :--- |
 | `max_file_bytes` | 50 MB | Allows large ICD PDFs while blocking accidental dumps |
-| `max_files` | 100 | Caps crawl breadth across all `--docs-dir` paths |
+| `max_files` | 300 | Caps crawl breadth across all `--docs-dir` paths |
 | `max_total_extracted_bytes` | 10 MB | Bounds total in-memory text and chunk indexing |
 | `max_read_chars` | 8,000 | Forces bounded paging per `read_reference_doc` call |
 | `max_pdf_pages_per_call` | 5 | Keeps dense bit-layout tables legible per read |
