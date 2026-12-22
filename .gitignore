@@ -1,0 +1,81 @@
+# =============================================================================
+# dfdl_agent_author — .gitignore
+# Copy or rename this file to `.gitignore` in the repository root.
+# =============================================================================
+
+# --- Ephemeral DFDL Agent Runs & Apache Daffodil Artifacts ---
+build/
+*.dfdl.bin
+*.parser.bin
+*.roundtrip
+*.infoset.xml
+eval_results/
+eval_reports/
+
+# --- Local RAG / Embedding Caches (keep tracked git submodule data/raw/daffodil) ---
+data/index/
+data/processed/
+data/cache/
+data/chroma/
+*.faiss
+*.sqlite3
+
+# --- Environment Variables & Secrets ---
+.env
+.env.*
+!.env.example
+!env.example.txt
+*.pem
+*.key
+
+# --- Python & Virtual Environments ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+ENV/
+env/
+.Python
+dist/
+*.egg-info/
+*.egg
+.eggs/
+pip-wheel-metadata/
+
+# --- Testing, Linting & Type Checking ---
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# --- JVM / Scala / Daffodil Local Build Outputs (if built locally) ---
+*.class
+*.jar
+target/
+.bsp/
+.bloop/
+
+# --- Logs, Temp Files & Notebooks ---
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+.ipynb_checkpoints/
+
+# --- Editors, IDEs & OS Junk ---
+.vscode/
+.idea/
+*.code-workspace
+.DS_Store
+Thumbs.db
+
+# --- Agent prompt specific context ---
+specs/

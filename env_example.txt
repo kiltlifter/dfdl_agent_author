@@ -1,0 +1,48 @@
+# Copy this file to .env in the root of dfdl_agent_author/ (and keep .env gitignored)
+# Precedence: CLI flags > existing shell environment > .env file
+
+# --- LangSmith Tracing & Evals ---
+LANGSMITH_TRACING=true
+LANGSMITH_ENDPOINT=https://api.smith.langchain.com
+LANGSMITH_API_KEY=lsv2_pt_your_key_here
+LANGSMITH_PROJECT=dfdl-agent-author
+
+# Legacy LangSmith env var aliases (supported as fallbacks if LANGSMITH_* are unset)
+# LANGCHAIN_TRACING_V2=true
+# LANGCHAIN_ENDPOINT=https://api.smith.langchain.com
+# LANGCHAIN_API_KEY=lsv2_pt_your_key_here
+# LANGCHAIN_PROJECT=dfdl-agent-author
+
+# --- Model Configuration (Local OpenAI-compatible OR Cloud) ---
+# Example 1: Local llama.cpp / vLLM / Ollama OpenAI-compatible endpoint
+DFDL_BUILDER_MODEL=qwen2.5-coder-32b
+DFDL_CRITIC_MODEL=qwen2.5-coder-32b
+DFDL_BASE_URL=http://localhost:8080/v1
+# OPENAI_BASE_URL=http://localhost:8080/v1   # fallback if DFDL_BASE_URL is unset
+OPENAI_API_KEY=local-not-needed
+
+# Example 2: Cloud providers (comment out DFDL_BASE_URL / OPENAI_BASE_URL above)
+# DFDL_BUILDER_MODEL=google_genai:gemini-2.5-flash
+# DFDL_CRITIC_MODEL=google_genai:gemini-2.5-flash
+# GOOGLE_API_KEY=
+# GEMINI_API_KEY=
+# DFDL_BUILDER_MODEL=openai:gpt-4o
+# DFDL_CRITIC_MODEL=openai:gpt-4o-mini
+# OPENAI_API_KEY=sk-...
+# DFDL_BUILDER_MODEL=anthropic:claude-sonnet-4-20250514
+# ANTHROPIC_API_KEY=sk-ant-...
+
+# --- Apache Daffodil CLI & JVM ---
+DAFFODIL_BIN=daffodil
+# DAFFODIL_CLASSPATH=./schemas:./lib/custom-layers.jar
+# DAFFODIL_JAVA_OPTS=-Xmx4g
+
+# --- Deep Agents Skills (comma- or pathsep-separated; merges with --skill) ---
+# DFDL_SKILLS=./skills/
+
+# --- Reference Specification Docs (comma- or pathsep-separated; merges with --docs-dir) ---
+# DFDL_DOCS_DIRS=./specs/icd_pdfs,./specs/html_docs
+
+# --- Raw Sample Test Data Smoke-Testing (merges with --test-data-dir / --roundtrip-test-data) ---
+# DFDL_TEST_DATA_DIRS=./samples/valid_captures
+# DFDL_TEST_DATA_ROUNDTRIP=true
