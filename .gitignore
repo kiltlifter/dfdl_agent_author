@@ -79,3 +79,6 @@ Thumbs.db
 
 # --- Agent prompt specific context ---
 specs/
+
+# Run specific configs
+tests/fixtures/

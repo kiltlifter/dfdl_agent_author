@@ -11,8 +11,16 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
-from agent.doc_tools import DocLimits
-from agent.nodes import hitl_node, make_build_node, make_review_node, make_test_node
+from agent.doc_tools import DocCatalog, DocLimits
+from agent.nodes import (
+    DEFAULT_REVIEW_MAX_SCHEMA_CHARS,
+    DEFAULT_REVIEW_MAX_TDML_CHARS,
+    hitl_node,
+    make_build_node,
+    make_review_node,
+    make_test_node,
+    sample_conflict_hitl_node,
+)
 from agent.state import DFDLGraphState
 from daffodil.guardrails import GuardrailPolicy
 from daffodil.rag import DFDLKnowledgeBase
@@ -20,15 +28,30 @@ from daffodil.rag import DFDLKnowledgeBase
 
 def route_after_review(
     state: DFDLGraphState,
-) -> Literal["build", "hitl", "__end__"]:
-    """Route to END on approval, loop to build while retries remain, else HITL."""
-    if state.get("status") == "approved":
+) -> Literal["build", "hitl", "sample_conflict_hitl", "__end__"]:
+    """Route to END on approval/abort, early HITL on spec-vs-sample conflict, else build/hitl."""
+    status = state.get("status")
+    if status in ("approved", "aborted"):
         return "__end__"
+    if status == "sample_conflict":
+        return "sample_conflict_hitl"
     iteration = state.get("iteration", 0)
     max_iterations = state.get("max_iterations", 5)
     if iteration < max_iterations:
         return "build"
     return "hitl"
+
+
+def route_after_sample_conflict(
+    state: DFDLGraphState,
+) -> Literal["build", "test", "__end__"]:
+    """Route after spec-vs-sample HITL: fast-retest on ignore, build on guidance/retry, else END."""
+    status = state.get("status")
+    if status == "retest":
+        return "test"
+    if status == "running":
+        return "build"
+    return "__end__"
 
 
 def route_after_hitl(state: DFDLGraphState) -> Literal["build", "__end__"]:
@@ -56,6 +79,9 @@ def build_dfdl_graph(
 ) -> Any:
     """Assemble and compile the ``dfdl_agent_author`` LangGraph state machine."""
     graph = StateGraph(DFDLGraphState)
+    doc_catalog = (
+        DocCatalog.from_dirs(docs_dirs, limits=doc_limits) if docs_dirs else None
+    )
 
     graph.add_node(
         "build",
@@ -65,6 +91,7 @@ def build_dfdl_graph(
             skill_paths=skill_paths,
             docs_dirs=docs_dirs,
             doc_limits=doc_limits,
+            doc_catalog=doc_catalog,
             daffodil_bin=daffodil_bin,
             classpath=classpath,
             timeout_sec=timeout_sec,
@@ -83,9 +110,15 @@ def build_dfdl_graph(
     )
     graph.add_node(
         "review",
-        make_review_node(critic_model, kb, policy=policy),
+        make_review_node(
+            critic_model,
+            kb,
+            policy=policy,
+            doc_catalog=doc_catalog,
+        ),
     )
     graph.add_node("hitl", hitl_node)
+    graph.add_node("sample_conflict_hitl", sample_conflict_hitl_node)
 
     graph.add_edge(START, "build")
     graph.add_edge("build", "test")
@@ -93,7 +126,17 @@ def build_dfdl_graph(
     graph.add_conditional_edges(
         "review",
         route_after_review,
-        {"build": "build", "hitl": "hitl", "__end__": END},
+        {
+            "build": "build",
+            "hitl": "hitl",
+            "sample_conflict_hitl": "sample_conflict_hitl",
+            "__end__": END,
+        },
+    )
+    graph.add_conditional_edges(
+        "sample_conflict_hitl",
+        route_after_sample_conflict,
+        {"build": "build", "test": "test", "__end__": END},
     )
     graph.add_conditional_edges(
         "hitl",
@@ -117,6 +160,10 @@ def make_initial_state(
     tdml_filename: str = "agent_tests.tdml",
     locked_tdml_paths: list[Path | str] | None = None,
     max_iterations: int = 5,
+    allow_budget_hitl: bool = True,
+    allow_sample_conflict_hitl: bool = True,
+    review_max_schema_chars: int = DEFAULT_REVIEW_MAX_SCHEMA_CHARS,
+    review_max_tdml_chars: int = DEFAULT_REVIEW_MAX_TDML_CHARS,
 ) -> DFDLGraphState:
     """Create a clean initial ``DFDLGraphState`` for a new ``build/<run_id>/`` run."""
     return DFDLGraphState(
@@ -144,4 +191,11 @@ def make_initial_state(
         review_decision=None,
         review_feedback="",
         human_guidance=None,
+        allow_budget_hitl=allow_budget_hitl,
+        allow_sample_conflict_hitl=allow_sample_conflict_hitl,
+        ignored_sample_paths=[],
+        sample_conflict_dismissed_paths=[],
+        review_max_schema_chars=review_max_schema_chars,
+        review_max_tdml_chars=review_max_tdml_chars,
+        review_truncation_approved_sizes=None,
     )

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,52 @@ from agent.graph import build_dfdl_graph, make_initial_state
 from daffodil.rag import DFDLKnowledgeBase
 
 
+_LANGCHAIN_PROVIDER_PREFIXES = frozenset(
+    {
+        "google_genai",
+        "google_vertexai",
+        "anthropic",
+        "openai",
+        "azure_openai",
+        "bedrock",
+        "bedrock_converse",
+        "cohere",
+        "mistralai",
+        "groq",
+        "ollama",
+        "deepseek",
+        "xai",
+    }
+)
+
+_PROVIDER_PACKAGES: dict[str, tuple[str, str]] = {
+    "google_genai": ("langchain_google_genai", "langchain-google-genai"),
+    "google_vertexai": ("langchain_google_vertexai", "langchain-google-vertexai"),
+    "anthropic": ("langchain_anthropic", "langchain-anthropic"),
+    "openai": ("langchain_openai", "langchain-openai"),
+    "ollama": ("langchain_ollama", "langchain-ollama"),
+}
+
+
+def _has_provider_prefix(model_name: str) -> bool:
+    """Return True if ``model_name`` uses an explicit LangChain ``provider:model`` prefix."""
+    prefix, sep, _ = model_name.partition(":")
+    return bool(sep) and prefix in _LANGCHAIN_PROVIDER_PREFIXES
+
+
+def _ensure_provider_package(model_name: str) -> None:
+    """Raise a clear installation error if the provider integration package is missing."""
+    prefix, sep, _ = model_name.partition(":")
+    if not sep or prefix not in _PROVIDER_PACKAGES:
+        return
+    module_name, dist_name = _PROVIDER_PACKAGES[prefix]
+    if importlib.util.find_spec(module_name) is None:
+        raise SystemExit(
+            f"Error: model {model_name!r} requires '{dist_name}', which is not installed. "
+            f"Install it with: uv add {dist_name}"
+        )
+
+
 def create_chat_model(
     model_name: str,
     *,
@@ -47,7 +94,7 @@ def create_chat_model(
     temperature: float = 0.0,
 ) -> BaseChatModel:
     """Instantiate a local OpenAI-compatible or cloud LangChain chat model."""
-    if base_url:
+    if base_url and not _has_provider_prefix(model_name):
         from langchain_openai import ChatOpenAI
 
         resolved_key = api_key or os.environ.get("OPENAI_API_KEY") or "local-not-needed"
@@ -58,12 +105,24 @@ def create_chat_model(
             temperature=temperature,
         )
 
+    _ensure_provider_package(model_name)
+
     from langchain.chat_models import init_chat_model
 
     kwargs: dict[str, Any] = {"temperature": temperature}
     if api_key:
         kwargs["api_key"] = api_key
-    return init_chat_model(model_name, **kwargs)
+    try:
+        return init_chat_model(model_name, **kwargs)
+    except ImportError as exc:
+        prefix, sep, _ = model_name.partition(":")
+        if sep and prefix in _PROVIDER_PACKAGES:
+            _, dist_name = _PROVIDER_PACKAGES[prefix]
+            raise SystemExit(
+                f"Error: model {model_name!r} requires '{dist_name}', which is not installed. "
+                f"Install it with: uv add {dist_name}"
+            ) from exc
+        raise
 
 
 def load_knowledge_base(
@@ -87,7 +146,72 @@ def load_knowledge_base(
 
 
 def _prompt_hitl_decision(interrupt_payload: Any) -> dict[str, Any]:
-    """Prompt the operator in the terminal when LangGraph pauses at ``hitl_node``."""
+    """Prompt the operator in the terminal when LangGraph pauses via ``interrupt()``."""
+    if isinstance(interrupt_payload, dict) and interrupt_payload.get("kind") == "spec_sample_conflict":
+        print("\n=== Suspected Spec vs. Sample Data Conflict (HITL Pause) ===", file=sys.stderr)
+        print(interrupt_payload.get("message", ""), file=sys.stderr)
+        reason = interrupt_payload.get("sample_mismatch_reason") or ""
+        if reason:
+            print(f"\nReviewer diagnosis:\n  {reason}", file=sys.stderr)
+        flagged = interrupt_payload.get("flagged_paths") or []
+        failing = interrupt_payload.get("failing_samples") or []
+        for sample in failing:
+            path_str = sample.get("input_path", "?")
+            size_str = (
+                f" ({sample['size_bytes']} bytes)"
+                if sample.get("size_bytes") is not None
+                else ""
+            )
+            print(f"\nFailing sample: {path_str}{size_str}", file=sys.stderr)
+            if sample.get("error"):
+                print(f"  Error: {sample['error']}", file=sys.stderr)
+            if sample.get("hex_preview"):
+                print(str(sample["hex_preview"]), file=sys.stderr)
+        choice = input(
+            "\nAction ([i]gnore mismatched sample(s) / [g]uidance to adapt schema / "
+            "[r]etry as schema bug / [q]uit): "
+        ).strip().lower()
+        if choice in ("i", "ignore"):
+            return {"action": "ignore", "paths": flagged}
+        if choice in ("g", "guidance"):
+            guidance = input("Guidance (e.g., 'strip 4-byte header' or 'captures are v7'): ").strip()
+            return {"action": "guidance", "guidance": guidance}
+        if choice in ("q", "quit", "abort"):
+            return {"action": "abort"}
+        guidance = input("Optional guidance for retry (press Enter to skip): ").strip()
+        return {"action": "retry", "guidance": guidance}
+
+    if isinstance(interrupt_payload, dict) and interrupt_payload.get("kind") == "budget_exceeded":
+        print("\n=== Review Budget Exceeded (HITL Pause) ===", file=sys.stderr)
+        print(interrupt_payload.get("message", ""), file=sys.stderr)
+        files = interrupt_payload.get("schema_files") or []
+        if files:
+            print(f"Schema files: {', '.join(files)}", file=sys.stderr)
+        actual_schema = int(interrupt_payload.get("actual_schema_chars") or 0)
+        budget_schema = int(interrupt_payload.get("review_max_schema_chars") or 0)
+        actual_tdml = int(interrupt_payload.get("actual_tdml_chars") or 0)
+        budget_tdml = int(interrupt_payload.get("review_max_tdml_chars") or 0)
+        print(
+            f"Schema size: {actual_schema:,} chars (budget: {budget_schema:,})",
+            file=sys.stderr,
+        )
+        print(
+            f"TDML size:   {actual_tdml:,} chars (budget: {budget_tdml:,})",
+            file=sys.stderr,
+        )
+        choice = input(
+            "Action ([e]xpand to fit full files / [c]ontinue truncated / [q]uit): "
+        ).strip().lower()
+        if choice in ("e", "expand"):
+            return {
+                "action": "expand",
+                "review_max_schema_chars": max(budget_schema, actual_schema),
+                "review_max_tdml_chars": max(budget_tdml, actual_tdml),
+            }
+        if choice in ("q", "quit", "abort"):
+            return {"action": "abort"}
+        return {"action": "continue"}
+
     print("\n=== Human-in-the-Loop Pause ===", file=sys.stderr)
     if isinstance(interrupt_payload, dict):
         print(interrupt_payload.get("message", ""), file=sys.stderr)
@@ -205,10 +329,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="OpenAI-compatible base URL (falls back to DFDL_BASE_URL / OPENAI_BASE_URL).",
     )
     parser.add_argument(
+        "--critic-base-url",
+        type=str,
+        default=None,
+        help=(
+            "Optional separate OpenAI-compatible base URL for the Review Critic "
+            "(falls back to DFDL_CRITIC_BASE_URL; ignored when --critic-model uses a "
+            "cloud provider prefix like google_genai:...)."
+        ),
+    )
+    parser.add_argument(
         "--api-key",
         type=str,
         default=None,
         help="Optional API key (falls back to provider env var or dummy key for local --base-url).",
+    )
+    parser.add_argument(
+        "--critic-api-key",
+        type=str,
+        default=None,
+        help="Optional separate API key for the Review Critic model.",
     )
     parser.add_argument("--temperature", type=float, default=0.0)
 
@@ -248,6 +388,7 @@ def main(argv: list[str] | None = None) -> int:
 
     critic_model_name = args.critic_model or settings.critic_model or builder_model_name
     base_url = args.base_url or settings.base_url
+    critic_explicit_base_url = args.critic_base_url or settings.critic_base_url
     daffodil_bin = args.daffodil_bin or settings.daffodil_bin
 
     # Merge .env DFDL_SKILLS and CLI --skill flags (deduplicated, preserving order)
@@ -294,16 +435,27 @@ def main(argv: list[str] | None = None) -> int:
 
     kb = load_knowledge_base(args.index_dir, args.corpus)
 
+    builder_base_url = None if _has_provider_prefix(builder_model_name) else base_url
+    if critic_explicit_base_url:
+        critic_base_url: str | None = critic_explicit_base_url
+        critic_api_key: str | None = args.critic_api_key
+    elif _has_provider_prefix(critic_model_name):
+        critic_base_url = None
+        critic_api_key = args.critic_api_key
+    else:
+        critic_base_url = base_url
+        critic_api_key = args.critic_api_key or args.api_key
+
     builder_llm = create_chat_model(
         builder_model_name,
-        base_url=base_url,
+        base_url=builder_base_url,
         api_key=args.api_key,
         temperature=args.temperature,
     )
     critic_llm = create_chat_model(
         critic_model_name,
-        base_url=base_url,
-        api_key=args.api_key,
+        base_url=critic_base_url,
+        api_key=critic_api_key,
         temperature=0.0,
     )
 
@@ -350,7 +502,26 @@ def main(argv: list[str] | None = None) -> int:
         interrupt_obj = result["__interrupt__"][0]
         payload = getattr(interrupt_obj, "value", interrupt_obj)
         if args.non_interactive:
-            decision = {"action": "abort"}
+            if isinstance(payload, dict) and payload.get("kind") == "budget_exceeded":
+                print(
+                    "[warn] Review artifact budget exceeded "
+                    f"(schema={payload.get('actual_schema_chars')}/{payload.get('review_max_schema_chars')}, "
+                    f"tdml={payload.get('actual_tdml_chars')}/{payload.get('review_max_tdml_chars')}); "
+                    "continuing with truncated excerpts in --non-interactive mode.",
+                    file=sys.stderr,
+                )
+                decision: dict[str, Any] = {"action": "continue"}
+            elif isinstance(payload, dict) and payload.get("kind") == "spec_sample_conflict":
+                print(
+                    "[warn] Suspected spec-vs-sample conflict "
+                    f"(samples={payload.get('flagged_paths')}, "
+                    f"reason={payload.get('sample_mismatch_reason')}); "
+                    "continuing normal iteration in --non-interactive mode.",
+                    file=sys.stderr,
+                )
+                decision = {"action": "retry"}
+            else:
+                decision = {"action": "abort"}
         else:
             decision = _prompt_hitl_decision(payload)
         result = graph.invoke(Command(resume=decision), config=config)

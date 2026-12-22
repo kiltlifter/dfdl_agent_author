@@ -234,6 +234,8 @@ def run_eval_suite(
             build_dir=task_build_dir,
             schema_filename=schema_filename,
             max_iterations=max_iterations,
+            allow_budget_hitl=False,
+            allow_sample_conflict_hitl=False,
         )
 
         t0 = time.perf_counter()
@@ -420,6 +422,8 @@ def run_langsmith_eval(
             build_dir=task_build_dir,
             schema_filename=schema_filename,
             max_iterations=max_iterations,
+            allow_budget_hitl=False,
+            allow_sample_conflict_hitl=False,
         )
         t0 = time.perf_counter()
         final_state = graph.invoke(

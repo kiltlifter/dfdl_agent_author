@@ -140,6 +140,15 @@ Configuration precedence is: **CLI flags > existing shell environment > `.env` f
   DFDL_BASE_URL=http://localhost:8080/v1
   OPENAI_API_KEY=local-not-needed
   ```
+- **Mixed setup (local builder + cloud judge, or separate endpoints)**: models with an explicit LangChain provider prefix (`google_genai:...`, `anthropic:...`, `openai:...`, etc.) automatically route through their cloud provider instead of inheriting `DFDL_BASE_URL` (while Ollama-style tags such as `qwen2.5-coder:32b` continue using `DFDL_BASE_URL`). You can also point the critic at a second local OpenAI-compatible server via `DFDL_CRITIC_BASE_URL`:
+  ```dotenv
+  # Local builder + Gemini critic (requires `uv add langchain-google-genai`)
+  DFDL_BUILDER_MODEL=qwen2.5-coder-32b
+  DFDL_BASE_URL=http://localhost:8080/v1
+  OPENAI_API_KEY=local-not-needed
+  DFDL_CRITIC_MODEL=google_genai:gemini-2.5-pro
+  GOOGLE_API_KEY=your_key_here
+  ```
 - **Cloud provider** (Google Gemini, OpenAI, Anthropic): comment out `DFDL_BASE_URL` and `OPENAI_BASE_URL`, then use LangChain's `provider:model` format with an underscore:
   ```dotenv
   # Google Gemini (requires `uv add langchain-google-genai`)
@@ -226,14 +235,19 @@ uv run python -m agent.cli \
 | `--build-dir` | — | Ephemeral output directory (default: `build/run_<UTC_timestamp>`) |
 | `--daffodil-bin` | `DAFFODIL_BIN` | Path to the Apache Daffodil CLI binary |
 | `--builder-model` / `--critic-model` | `DFDL_BUILDER_MODEL` / `DFDL_CRITIC_MODEL` | LLM identifiers for the Build DeepAgent and Review Critic |
-| `--base-url` / `--api-key` | `DFDL_BASE_URL` / `OPENAI_API_KEY` | OpenAI-compatible endpoint and API key |
+| `--base-url` / `--api-key` | `DFDL_BASE_URL` / `OPENAI_API_KEY` | OpenAI-compatible endpoint and API key (local builder/default) |
+| `--critic-base-url` / `--critic-api-key` | `DFDL_CRITIC_BASE_URL` / — | Optional separate endpoint and API key for the Review Critic |
 | `--langsmith-project` / `--no-tracing` | `LANGSMITH_PROJECT` / `LANGSMITH_TRACING` | Override LangSmith project or disable tracing for a run |
-| `--non-interactive` | — | Automatically abort on HITL pause instead of prompting in the terminal |
+| `--non-interactive` | — | Never block on HITL prompts (continues truncated on budget prompt; aborts on max-iterations pause) |
 | `--env-file` | — | Path to `.env` file (default: `.env`) |
 
 ### Human-in-the-Loop (HITL) & Outputs
 
-If the schema is not approved within `--max-iterations`, the graph pauses at `hitl_node` and prompts you to `[r]etry` with guidance (adding 2 iterations), `[a]pprove`, or `[q]uit` (or aborts automatically with `--non-interactive`).
+Three interactive HITL checkpoints protect runs:
+
+- **Review budget check (`review_node`)**: If the generated `.dfdl.xsd` files or `.tdml` suite exceed the default critic review character budgets (`30,000` / `15,000` chars), the CLI pauses and lets you `[e]xpand` the budget to review the full files, `[c]ontinue` with truncated excerpts, or `[q]uit` (under `--non-interactive`, it automatically continues truncated and logs a warning to `stderr`).
+- **Spec-vs-sample conflict check (`sample_conflict_hitl`)**: When raw `--test-data-dir` smoke tests fail, Daffodil attaches a bounded hex+ASCII header (and failure-offset) preview to the failure report. If the critic detects structural evidence that a capture itself contradicts the provided spec/ICD (e.g., extra framing bytes, wrong protocol version, truncation), the CLI pauses early and displays the hex preview so you can `[i]gnore` the mismatched sample(s) for this run, provide `[g]uidance` to adapt the schema, `[r]etry` as a schema bug, or `[q]uit` (under `--non-interactive`, it logs a warning and continues iterating).
+- **Max-iterations pause (`hitl_node`)**: If the schema is not approved within `--max-iterations`, the graph pauses and prompts you to `[r]etry` with guidance (adding 2 iterations), `[a]pprove`, or `[q]uit` (or aborts automatically with `--non-interactive`).
 
 On completion, the CLI prints a JSON summary to stdout (`status`, `iteration`, `build_dir`, `schema_path`, `tdml_path`, `skills_loaded`, `docs_dirs`, `sample_smoke_total`, `sample_smoke_passed`, `langsmith_project`) and exits `0` on `approved` or `1` otherwise.
 

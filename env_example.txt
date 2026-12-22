@@ -13,17 +13,25 @@ LANGSMITH_PROJECT=dfdl-agent-author
 # LANGCHAIN_API_KEY=lsv2_pt_your_key_here
 # LANGCHAIN_PROJECT=dfdl-agent-author
 
-# --- Model Configuration (Local OpenAI-compatible OR Cloud) ---
+# --- Model Configuration (Local OpenAI-compatible, Cloud, OR Mixed) ---
 # Example 1: Local llama.cpp / vLLM / Ollama OpenAI-compatible endpoint
 DFDL_BUILDER_MODEL=qwen2.5-coder-32b
 DFDL_CRITIC_MODEL=qwen2.5-coder-32b
 DFDL_BASE_URL=http://localhost:8080/v1
-# OPENAI_BASE_URL=http://localhost:8080/v1   # fallback if DFDL_BASE_URL is unset
+# DFDL_CRITIC_BASE_URL=http://localhost:8081/v1  # optional separate endpoint for critic
+# OPENAI_BASE_URL=http://localhost:8080/v1       # fallback if DFDL_BASE_URL is unset
 OPENAI_API_KEY=local-not-needed
 
-# Example 2: Cloud providers (comment out DFDL_BASE_URL / OPENAI_BASE_URL above)
+# Example 2: Mixed — local builder + cloud Gemini judge (requires `uv add langchain-google-genai`)
+# Cloud provider prefixes (google_genai:..., anthropic:..., openai:...) automatically bypass DFDL_BASE_URL.
+# DFDL_BUILDER_MODEL=qwen2.5-coder-32b
+# DFDL_BASE_URL=http://localhost:8080/v1
+# DFDL_CRITIC_MODEL=google_genai:gemini-2.5-pro
+# GOOGLE_API_KEY=your_key_here
+
+# Example 3: Cloud providers for both builder & critic (comment out DFDL_BASE_URL / OPENAI_BASE_URL)
 # DFDL_BUILDER_MODEL=google_genai:gemini-2.5-flash
-# DFDL_CRITIC_MODEL=google_genai:gemini-2.5-flash
+# DFDL_CRITIC_MODEL=google_genai:gemini-2.5-pro
 # GOOGLE_API_KEY=
 # GEMINI_API_KEY=
 # DFDL_BUILDER_MODEL=openai:gpt-4o

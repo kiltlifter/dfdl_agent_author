@@ -135,6 +135,9 @@ class SampleSmokeResult(BaseModel):
     parse_success: bool
     roundtrip_checked: bool = False
     roundtrip_matched: bool | None = None
+    size_bytes: int | None = None
+    failure_byte_offset: int | None = None
+    hex_preview: str | None = None
     parse_result: ParseResult | None = None
     unparse_result: UnparseResult | None = None
     error: str | None = None
@@ -193,6 +196,82 @@ _TOTAL_LINE_RE = re.compile(
     r"Total:\s*(\d+),\s*Pass:\s*(\d+),\s*Fail:\s*(\d+),\s*Not Found:\s*(\d+)",
     re.IGNORECASE,
 )
+
+_BYTE_POS_1B_RE = re.compile(r"\bBytePos1b\s*=\s*(\d+)", re.IGNORECASE)
+_BYTE_POS_0B_RE = re.compile(r"\bBytePos0b\s*=\s*(\d+)", re.IGNORECASE)
+_BIT_POS_1B_RE = re.compile(r"\bBitPos1b\s*=\s*(\d+)", re.IGNORECASE)
+_BYTE_WORD_RE = re.compile(r"\bbyte\s+(\d+)\b", re.IGNORECASE)
+
+
+def _format_hex_dump(data: bytes, *, start_offset: int = 0) -> str:
+    """Render bytes into a compact 16-byte/row hex + ASCII dump."""
+    lines: list[str] = []
+    for rel in range(0, len(data), 16):
+        chunk = data[rel : rel + 16]
+        hex_part = " ".join(f"{b:02x}" for b in chunk)
+        ascii_part = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+        lines.append(f"  {start_offset + rel:08x}: {hex_part:<47}  |{ascii_part}|")
+    return "\n".join(lines)
+
+
+def _extract_failure_byte_offset(
+    diagnostics: Sequence[Diagnostic],
+    raw_text: str = "",
+) -> int | None:
+    """Extract a 0-based byte offset from Daffodil diagnostic location strings."""
+    corpus = "\n".join(
+        [*(d.raw_line for d in diagnostics), *(d.message for d in diagnostics), raw_text]
+    )
+    m = _BYTE_POS_1B_RE.search(corpus)
+    if m:
+        return max(0, int(m.group(1)) - 1)
+    m = _BYTE_POS_0B_RE.search(corpus)
+    if m:
+        return max(0, int(m.group(1)))
+    m = _BIT_POS_1B_RE.search(corpus)
+    if m:
+        return max(0, (int(m.group(1)) - 1) // 8)
+    m = _BYTE_WORD_RE.search(corpus)
+    if m:
+        return max(0, int(m.group(1)))
+    return None
+
+
+def _build_sample_hex_preview(
+    sample_path: Path,
+    *,
+    failure_byte_offset: int | None = None,
+    header_bytes: int = 64,
+    context_bytes: int = 32,
+) -> tuple[int, str]:
+    """Build a bounded hex+ASCII header preview (plus failure-offset window if past header)."""
+    data = sample_path.read_bytes()
+    total_size = len(data)
+    sections: list[str] = []
+    header_slice = data[:header_bytes]
+    if header_slice:
+        sections.append(
+            f"Header bytes 0..{len(header_slice) - 1} (of {total_size} total):\n"
+            + _format_hex_dump(header_slice, start_offset=0)
+        )
+    else:
+        sections.append("(empty file: 0 bytes)")
+
+    if (
+        failure_byte_offset is not None
+        and total_size > header_bytes
+        and failure_byte_offset >= header_bytes
+    ):
+        clamped = min(failure_byte_offset, total_size - 1)
+        win_start = max(header_bytes, (clamped - 16) // 16 * 16)
+        win_end = min(total_size, clamped + context_bytes)
+        if win_start < win_end:
+            sections.append(
+                f"Around failure offset 0x{failure_byte_offset:x} (byte {failure_byte_offset}):\n"
+                + _format_hex_dump(data[win_start:win_end], start_offset=win_start)
+            )
+
+    return total_size, "\n".join(sections)
 
 _DIAGNOSTIC_PATTERNS: list[
     tuple[re.Pattern[str], DiagnosticCategory, Literal["error", "warning", "info"]]
@@ -719,9 +798,13 @@ class DaffodilRunner:
         roundtrip: bool = False,
         extensions: Sequence[str] = (".bin", ".dat", ".txt"),
         max_files: int = 50,
+        ignored_paths: Sequence[Path | str] | None = None,
     ) -> list[SampleSmokeResult]:
         """Parse (and optionally round-trip unparse) raw sample files in ``data_dirs``."""
         allowed = {ext.lower() for ext in extensions}
+        ignored_resolved = {
+            str(Path(p).expanduser().resolve()) for p in (ignored_paths or ())
+        }
         smoke_dir = self.build_dir / "_smoke"
         smoke_dir.mkdir(parents=True, exist_ok=True)
         results: list[SampleSmokeResult] = []
@@ -742,10 +825,13 @@ class DaffodilRunner:
                 if len(sample_files) >= max_files:
                     break
                 if candidate.is_file() and candidate.suffix.lower() in allowed:
+                    if str(candidate.resolve()) in ignored_resolved:
+                        continue
                     sample_files.append(candidate)
 
         for idx, sample_path in enumerate(sample_files, start=1):
             infoset_out = smoke_dir / f"{idx:03d}_{sample_path.name}.xml"
+            size_bytes = sample_path.stat().st_size if sample_path.is_file() else None
             parse_res = self.parse_file(
                 sample_path,
                 schema_path=schema_path,
@@ -754,12 +840,26 @@ class DaffodilRunner:
                 output_path=infoset_out,
             )
             if not parse_res.success or not roundtrip or not parse_res.output_path:
+                fail_offset: int | None = None
+                hex_preview: str | None = None
+                if not parse_res.success and sample_path.is_file():
+                    fail_offset = _extract_failure_byte_offset(
+                        parse_res.diagnostics,
+                        f"{parse_res.raw_stdout}\n{parse_res.raw_stderr}",
+                    )
+                    size_bytes, hex_preview = _build_sample_hex_preview(
+                        sample_path,
+                        failure_byte_offset=fail_offset,
+                    )
                 results.append(
                     SampleSmokeResult(
                         input_path=str(sample_path),
                         parse_success=parse_res.success,
                         roundtrip_checked=False,
                         roundtrip_matched=None,
+                        size_bytes=size_bytes,
+                        failure_byte_offset=fail_offset,
+                        hex_preview=hex_preview,
                         parse_result=parse_res,
                         error=None if parse_res.success else (
                             "; ".join(d.message for d in parse_res.diagnostics[:3])
@@ -780,16 +880,48 @@ class DaffodilRunner:
             )
             matched = False
             err: str | None = None
+            fail_offset = None
+            hex_preview = None
             if unparse_res.success and unparse_res.output_path:
                 orig_bytes = sample_path.read_bytes()
                 rt_bytes = Path(unparse_res.output_path).read_bytes()
+                size_bytes = len(orig_bytes)
                 matched = orig_bytes == rt_bytes
                 if not matched:
+                    first_diff = next(
+                        (i for i, (a, b) in enumerate(zip(orig_bytes, rt_bytes)) if a != b),
+                        min(len(orig_bytes), len(rt_bytes)),
+                    )
+                    fail_offset = first_diff
+                    orig_byte = (
+                        f"0x{orig_bytes[first_diff]:02x}"
+                        if first_diff < len(orig_bytes)
+                        else "EOF"
+                    )
+                    rt_byte = (
+                        f"0x{rt_bytes[first_diff]:02x}"
+                        if first_diff < len(rt_bytes)
+                        else "EOF"
+                    )
                     err = (
-                        f"Round-trip byte mismatch: input={len(orig_bytes)} bytes, "
-                        f"unparsed={len(rt_bytes)} bytes"
+                        f"Round-trip byte mismatch at offset {first_diff} (0x{first_diff:x}): "
+                        f"input={orig_byte}, unparsed={rt_byte} "
+                        f"(input={len(orig_bytes)} bytes, unparsed={len(rt_bytes)} bytes)"
+                    )
+                    _, hex_preview = _build_sample_hex_preview(
+                        sample_path,
+                        failure_byte_offset=fail_offset,
                     )
             else:
+                fail_offset = _extract_failure_byte_offset(
+                    unparse_res.diagnostics,
+                    f"{unparse_res.raw_stdout}\n{unparse_res.raw_stderr}",
+                )
+                if sample_path.is_file():
+                    size_bytes, hex_preview = _build_sample_hex_preview(
+                        sample_path,
+                        failure_byte_offset=fail_offset,
+                    )
                 err = (
                     "; ".join(d.message for d in unparse_res.diagnostics[:3])
                     or unparse_res.raw_stderr.strip()[:300]
@@ -802,6 +934,9 @@ class DaffodilRunner:
                     parse_success=True,
                     roundtrip_checked=True,
                     roundtrip_matched=matched,
+                    size_bytes=size_bytes,
+                    failure_byte_offset=fail_offset,
+                    hex_preview=hex_preview,
                     parse_result=parse_res,
                     unparse_result=unparse_res,
                     error=err,

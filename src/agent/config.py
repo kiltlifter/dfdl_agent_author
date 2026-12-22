@@ -37,6 +37,7 @@ class AppSettings(BaseModel):
     builder_model: str | None = None
     critic_model: str | None = None
     base_url: str | None = None
+    critic_base_url: str | None = None
     daffodil_bin: str = "daffodil"
     skill_paths: list[str] = Field(default_factory=list)
     docs_dirs: list[str] = Field(default_factory=list)
@@ -105,6 +106,7 @@ def configure_environment(
         builder_model=os.environ.get("DFDL_BUILDER_MODEL"),
         critic_model=os.environ.get("DFDL_CRITIC_MODEL"),
         base_url=os.environ.get("DFDL_BASE_URL") or os.environ.get("OPENAI_BASE_URL"),
+        critic_base_url=os.environ.get("DFDL_CRITIC_BASE_URL"),
         daffodil_bin=os.environ.get("DAFFODIL_BIN", "daffodil"),
         skill_paths=_env_path_list("DFDL_SKILLS"),
         docs_dirs=_env_path_list("DFDL_DOCS_DIRS"),

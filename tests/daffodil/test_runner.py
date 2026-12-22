@@ -704,3 +704,42 @@ class TestSmokeTestSamples:
         assert "not found" in (results[0].error or "").lower()
         assert results[1].parse_success is True
         assert results[2].parse_success is True
+
+    def test_hex_preview_failure_offset_and_ignored_paths(self, tmp_path: Path) -> None:
+        samples = tmp_path / "captures"
+        samples.mkdir()
+        # 96-byte sample where parse fails at BytePos1b=81 (0-based byte 80 = 0x50)
+        bad_bytes = bytes(range(64)) + (b"\xaa" * 16) + b"\xde\xad\xbe\xef" + (b"\x00" * 12)
+        bad_file = samples / "bad_capture.bin"
+        bad_file.write_bytes(bad_bytes)
+        ignored_file = samples / "quarantined.bin"
+        ignored_file.write_bytes(b"\xff\xff\xff\xff")
+
+        schema = tmp_path / "fmt.dfdl.xsd"
+        schema.write_text("<schema/>", encoding="utf-8")
+        runner = DaffodilRunner(tmp_path / "build" / "smoke_hex")
+
+        def fake_run(cmd: list[str], **kwargs: object) -> MagicMock:
+            return MagicMock(
+                returncode=1,
+                stdout="",
+                stderr="[error] Parse Error: Left over data at BytePos1b=81",
+            )
+
+        with patch("daffodil.runner.subprocess.run", side_effect=fake_run):
+            results = runner.smoke_test_samples(
+                [samples],
+                schema_path=schema,
+                ignored_paths=[ignored_file],
+            )
+
+        assert len(results) == 1
+        res = results[0]
+        assert Path(res.input_path).name == "bad_capture.bin"
+        assert res.parse_success is False
+        assert res.size_bytes == len(bad_bytes)
+        assert res.failure_byte_offset == 80
+        assert res.hex_preview is not None
+        assert "Header bytes 0..63" in res.hex_preview
+        assert "Around failure offset 0x50 (byte 80)" in res.hex_preview
+        assert "de ad be ef" in res.hex_preview

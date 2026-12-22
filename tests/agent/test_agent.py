@@ -73,6 +73,7 @@ def _clear_env_keys(monkeypatch: pytest.MonkeyPatch) -> None:
         "DFDL_BUILDER_MODEL",
         "DFDL_CRITIC_MODEL",
         "DFDL_BASE_URL",
+        "DFDL_CRITIC_BASE_URL",
         "OPENAI_BASE_URL",
         "DAFFODIL_BIN",
         "DFDL_SKILLS",
@@ -632,10 +633,195 @@ def test_hitl_node_handles_approve_retry_and_abort(monkeypatch: pytest.MonkeyPat
 
 def test_graph_routing_functions() -> None:
     assert graph_mod.route_after_review({"status": "approved", "iteration": 1, "max_iterations": 5}) == "__end__"
+    assert graph_mod.route_after_review({"status": "aborted", "iteration": 1, "max_iterations": 5}) == "__end__"
     assert graph_mod.route_after_review({"status": "running", "iteration": 2, "max_iterations": 5}) == "build"
     assert graph_mod.route_after_review({"status": "running", "iteration": 5, "max_iterations": 5}) == "hitl"
     assert graph_mod.route_after_hitl({"status": "running"}) == "build"
     assert graph_mod.route_after_hitl({"status": "aborted"}) == "__end__"
+
+
+def test_review_node_includes_multifile_schemas_tdml_doc_manifest_and_spec_gaps(
+    tmp_path: Path,
+) -> None:
+    from agent.doc_tools import DocCatalog
+
+    bdir = tmp_path / "build" / "r_multi"
+    bdir.mkdir(parents=True)
+    schema_path = bdir / "schema.dfdl.xsd"
+    schema_path.write_text("<xs:schema id='primary'/>", encoding="utf-8")
+    (bdir / "companion_records.dfdl.xsd").write_text(
+        "<xs:schema id='companion'/>", encoding="utf-8"
+    )
+    smoke_dir = bdir / "_smoke"
+    smoke_dir.mkdir()
+    (smoke_dir / "ignored.dfdl.xsd").write_text("<xs:schema id='smoke_only'/>", encoding="utf-8")
+    tdml_path = bdir / "agent_tests.tdml"
+    tdml_path.write_text(VALID_TDML, encoding="utf-8")
+
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "packet_icd.md").write_text("# Packet ICD\n4-byte header\n", encoding="utf-8")
+    catalog = DocCatalog.from_dirs([docs_dir])
+
+    captured_messages: list[Any] = []
+    structured_mock = MagicMock()
+
+    def _fake_invoke(msgs: list[Any]) -> ReviewDecision:
+        captured_messages.extend(msgs)
+        return ReviewDecision(
+            approved=False,
+            root_cause="Missing bit alignment on header flags.",
+            spec_gaps=["Flags field should be 4-bit unsigned int, not xs:string."],
+            repair_instructions=["Update flags element in companion_records.dfdl.xsd."],
+        )
+
+    structured_mock.invoke.side_effect = _fake_invoke
+    critic_mock = MagicMock()
+    critic_mock.with_structured_output.return_value = structured_mock
+
+    review_node = nodes_mod.make_review_node(
+        critic_mock,
+        DFDLKnowledgeBase([], []),
+        policy=GuardrailPolicy(min_positive_cases=1, min_negative_cases=1),
+        doc_catalog=catalog,
+    )
+    state = graph_mod.make_initial_state(spec_text="4-byte header spec", build_dir=bdir)
+    state["schema_path"] = str(schema_path)
+    state["tdml_path"] = str(tdml_path)
+    state["iteration"] = 1
+    state["last_run_report"] = {
+        "overall_success": True,
+        "compile_result": {
+            "success": True,
+            "return_code": 0,
+            "sde_errors": [],
+            "warnings": [],
+            "raw_stdout": "NOISY_STDOUT_BLOB_SHOULD_NOT_BE_DUMPED",
+        },
+        "test_result": {
+            "success": True,
+            "total": 2,
+            "passed": 2,
+            "failed": 0,
+            "not_found": 0,
+            "cases": [],
+            "raw_stdout": "ANOTHER_NOISY_BLOB",
+        },
+    }
+
+    out = review_node(state)
+
+    human_prompt = captured_messages[1].content
+    assert "schema.dfdl.xsd" in human_prompt
+    assert "companion_records.dfdl.xsd" in human_prompt
+    assert "<xs:schema id='companion'/>" in human_prompt
+    assert "smoke_only" not in human_prompt
+    assert "agent_tests.tdml" in human_prompt
+    assert "pos_1" in human_prompt
+    assert "packet_icd.md" in human_prompt
+    assert "NOISY_STDOUT_BLOB_SHOULD_NOT_BE_DUMPED" not in human_prompt
+    assert "ANOTHER_NOISY_BLOB" not in human_prompt
+
+    assert out["status"] == "running"
+    assert out["review_decision"]["spec_gaps"] == [
+        "Flags field should be 4-bit unsigned int, not xs:string."
+    ]
+    assert "Spec gaps:" in out["review_feedback"]
+    assert "Flags field should be 4-bit unsigned int" in out["review_feedback"]
+
+
+def test_review_node_budget_hitl_expand_continue_abort_and_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bdir = tmp_path / "build" / "r_budget"
+    bdir.mkdir(parents=True)
+    schema_body = "<xs:schema>" + ("A" * 120) + "</xs:schema>"
+    schema_path = bdir / "schema.dfdl.xsd"
+    schema_path.write_text(schema_body, encoding="utf-8")
+    tdml_path = bdir / "agent_tests.tdml"
+    tdml_path.write_text(VALID_TDML, encoding="utf-8")
+
+    seen_prompts: list[str] = []
+    structured_mock = MagicMock()
+
+    def _invoke(msgs: list[Any]) -> ReviewDecision:
+        seen_prompts.append(msgs[1].content)
+        return ReviewDecision(approved=True)
+
+    structured_mock.invoke.side_effect = _invoke
+    critic_mock = MagicMock()
+    critic_mock.with_structured_output.return_value = structured_mock
+
+    review_node = nodes_mod.make_review_node(
+        critic_mock,
+        DFDLKnowledgeBase([], []),
+        policy=GuardrailPolicy(min_positive_cases=1, min_negative_cases=1),
+        max_schema_chars=40,
+        max_tdml_chars=5_000,
+    )
+
+    def _base_state(**overrides: Any) -> dict[str, Any]:
+        st = graph_mod.make_initial_state(
+            spec_text="spec",
+            build_dir=bdir,
+            review_max_schema_chars=40,
+            review_max_tdml_chars=5_000,
+            **overrides,
+        )
+        st["schema_path"] = str(schema_path)
+        st["tdml_path"] = str(tdml_path)
+        st["iteration"] = 1
+        st["last_run_report"] = {"overall_success": True}
+        return st
+
+    # 1. Expand raises budget and delivers full non-truncated schema to critic
+    captured_payloads: list[dict[str, Any]] = []
+
+    def _expand(payload: dict[str, Any]) -> dict[str, Any]:
+        captured_payloads.append(payload)
+        return {"action": "expand"}
+
+    monkeypatch.setattr(nodes_mod, "interrupt", _expand)
+    out_expand = review_node(_base_state())
+    assert captured_payloads[0]["kind"] == "budget_exceeded"
+    assert captured_payloads[0]["actual_schema_chars"] == len(schema_body)
+    assert out_expand["status"] == "approved"
+    assert out_expand["review_max_schema_chars"] == len(schema_body)
+    assert schema_body in seen_prompts[-1]
+    assert "truncated at" not in seen_prompts[-1]
+
+    # 2. Continue remembers approved truncated size so next call does not re-prompt
+    interrupt_calls = 0
+
+    def _continue(payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal interrupt_calls
+        interrupt_calls += 1
+        return {"action": "continue"}
+
+    monkeypatch.setattr(nodes_mod, "interrupt", _continue)
+    st_cont = _base_state()
+    out_cont = review_node(st_cont)
+    assert interrupt_calls == 1
+    assert "truncated at 40 chars" in seen_prompts[-1]
+    assert out_cont["review_truncation_approved_sizes"] == (len(schema_body), len(VALID_TDML))
+
+    st_cont["review_truncation_approved_sizes"] = out_cont["review_truncation_approved_sizes"]
+    review_node(st_cont)
+    assert interrupt_calls == 1  # not prompted again for same sizes
+
+    # 3. Abort terminates cleanly without calling critic
+    structured_mock.invoke.reset_mock()
+    monkeypatch.setattr(nodes_mod, "interrupt", lambda payload: {"action": "abort"})
+    out_abort = review_node(_base_state())
+    assert out_abort["status"] == "aborted"
+    structured_mock.invoke.assert_not_called()
+
+    # 4. allow_budget_hitl=False skips interrupt entirely (e.g. headless evals)
+    monkeypatch.setattr(
+        nodes_mod, "interrupt", MagicMock(side_effect=AssertionError("should not interrupt"))
+    )
+    out_disabled = review_node(_base_state(allow_budget_hitl=False))
+    assert out_disabled["status"] == "approved"
 
 
 # ---------------------------------------------------------------------------
@@ -715,3 +901,430 @@ def test_cli_merges_env_and_flag_skills_and_handles_non_interactive_hitl(
     assert summary["status"] == "aborted"
     assert summary["skills_loaded"] == ["/skills/env_a", "/skills/shared", "/skills/cli_b"]
     assert summary["langsmith_project"] is None  # disabled by --no-tracing
+
+
+def test_cli_mixed_provider_routing_and_missing_google_genai_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_env_keys(monkeypatch)
+    assert cli_mod._has_provider_prefix("google_genai:gemini-2.5-pro") is True
+    assert cli_mod._has_provider_prefix("anthropic:claude-sonnet-4-20250514") is True
+    assert cli_mod._has_provider_prefix("qwen2.5-coder:32b") is False
+    assert cli_mod._has_provider_prefix("qwen2.5-coder-32b") is False
+
+    # Missing langchain-google-genai raises a clear uv add hint
+    monkeypatch.setattr(cli_mod.importlib.util, "find_spec", lambda name: None)
+    with pytest.raises(SystemExit, match="uv add langchain-google-genai"):
+        cli_mod.create_chat_model("google_genai:gemini-2.5-pro")
+
+    # Local Ollama-tagged builder + cloud Gemini critic: critic must NOT inherit base_url/api_key
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "DFDL_BUILDER_MODEL=qwen2.5-coder:32b\n"
+        "DFDL_BASE_URL=http://localhost:11434/v1\n"
+        "DFDL_CRITIC_MODEL=google_genai:gemini-2.5-pro\n",
+        encoding="utf-8",
+    )
+
+    model_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _fake_create_model(model_name: str, **kwargs: Any) -> MagicMock:
+        model_calls.append((model_name, kwargs))
+        return MagicMock()
+
+    class _ApprovedGraph:
+        def invoke(self, inp: Any, config: dict[str, Any]) -> dict[str, Any]:
+            return {"status": "approved", "iteration": 1, "build_dir": str(tmp_path / "b")}
+
+    monkeypatch.setattr(cli_mod, "create_chat_model", _fake_create_model)
+    monkeypatch.setattr(cli_mod, "load_knowledge_base", lambda *a, **kw: DFDLKnowledgeBase([], []))
+    monkeypatch.setattr(cli_mod, "build_dfdl_graph", lambda **kw: _ApprovedGraph())
+
+    rc = cli_mod.main(
+        [
+            "--spec",
+            "4-byte int",
+            "--env-file",
+            str(env_file),
+            "--api-key",
+            "local-key",
+            "--build-dir",
+            str(tmp_path / "b"),
+            "--no-tracing",
+        ]
+    )
+    assert rc == 0
+    assert model_calls[0] == (
+        "qwen2.5-coder:32b",
+        {
+            "base_url": "http://localhost:11434/v1",
+            "api_key": "local-key",
+            "temperature": 0.0,
+        },
+    )
+    assert model_calls[1] == (
+        "google_genai:gemini-2.5-pro",
+        {
+            "base_url": None,
+            "api_key": None,
+            "temperature": 0.0,
+        },
+    )
+
+    # Explicit --critic-base-url routes critic to its own OpenAI-compatible server
+    model_calls.clear()
+    rc2 = cli_mod.main(
+        [
+            "--spec",
+            "4-byte int",
+            "--env-file",
+            str(env_file),
+            "--critic-model",
+            "critic-local",
+            "--critic-base-url",
+            "http://localhost:8081/v1",
+            "--critic-api-key",
+            "critic-key",
+            "--build-dir",
+            str(tmp_path / "b2"),
+            "--no-tracing",
+        ]
+    )
+    assert rc2 == 0
+    assert model_calls[1] == (
+        "critic-local",
+        {
+            "base_url": "http://localhost:8081/v1",
+            "api_key": "critic-key",
+            "temperature": 0.0,
+        },
+    )
+
+
+def test_cli_budget_exceeded_interrupt_interactive_and_non_interactive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _clear_env_keys(monkeypatch)
+
+    # Interactive prompt helper returns expanded budgets on 'e'
+    monkeypatch.setattr("builtins.input", lambda prompt: "e")
+    decision = cli_mod._prompt_hitl_decision(
+        {
+            "kind": "budget_exceeded",
+            "message": "Budget exceeded.",
+            "schema_files": ["schema.dfdl.xsd", "records.dfdl.xsd"],
+            "actual_schema_chars": 45_000,
+            "review_max_schema_chars": 30_000,
+            "actual_tdml_chars": 10_000,
+            "review_max_tdml_chars": 15_000,
+        }
+    )
+    assert decision == {
+        "action": "expand",
+        "review_max_schema_chars": 45_000,
+        "review_max_tdml_chars": 15_000,
+    }
+
+    # Non-interactive mode continues truncated on budget_exceeded instead of aborting
+    resumed_commands: list[Any] = []
+
+    class _BudgetGraph:
+        def invoke(self, inp: Any, config: dict[str, Any]) -> dict[str, Any]:
+            resumed_commands.append(inp)
+            if len(resumed_commands) == 1:
+                return {
+                    "__interrupt__": [
+                        SimpleNamespace(
+                            value={
+                                "kind": "budget_exceeded",
+                                "actual_schema_chars": 45_000,
+                                "review_max_schema_chars": 30_000,
+                                "actual_tdml_chars": 10_000,
+                                "review_max_tdml_chars": 15_000,
+                            }
+                        )
+                    ]
+                }
+            return {"status": "approved", "iteration": 1, "build_dir": str(tmp_path / "b3")}
+
+    monkeypatch.setattr(cli_mod, "create_chat_model", lambda *a, **kw: MagicMock())
+    monkeypatch.setattr(cli_mod, "load_knowledge_base", lambda *a, **kw: DFDLKnowledgeBase([], []))
+    monkeypatch.setattr(cli_mod, "build_dfdl_graph", lambda **kw: _BudgetGraph())
+
+    rc = cli_mod.main(
+        [
+            "--spec",
+            "4-byte int",
+            "--builder-model",
+            "local-coder",
+            "--build-dir",
+            str(tmp_path / "b3"),
+            "--no-tracing",
+            "--non-interactive",
+        ]
+    )
+    assert rc == 0
+    assert getattr(resumed_commands[1], "resume", None) == {"action": "continue"}
+    err = capsys.readouterr().err
+    assert "Review artifact budget exceeded" in err
+
+
+def test_patch_build_file_and_line_sliced_read_build_file(tmp_path: Path) -> None:
+    bdir = tmp_path / "build" / "patch_run"
+    tools = {t.name: t for t in nodes_mod.create_build_dir_tools(bdir)}
+
+    tools["write_build_file"].invoke(
+        {
+            "relative_path": "schema.dfdl.xsd",
+            "content": "line1\n<xs:element name='a'/>\n<xs:element name='b'/>\nline4\n",
+        }
+    )
+
+    # Line-sliced read returns numbered lines
+    sliced = tools["read_build_file"].invoke(
+        {"relative_path": "schema.dfdl.xsd", "start_line": 2, "end_line": 3}
+    )
+    assert "Showing lines 2-3 of 4" in sliced
+    assert "2: <xs:element name='a'/>" in sliced
+    assert "3: <xs:element name='b'/>" in sliced
+
+    # Unique patch succeeds
+    res = tools["patch_build_file"].invoke(
+        {
+            "relative_path": "schema.dfdl.xsd",
+            "old_text": "<xs:element name='b'/>",
+            "new_text": "<xs:element name='b'/>\n<xs:element name='c'/>",
+        }
+    )
+    assert "1 replacement(s)" in res
+    assert "<xs:element name='c'/>" in (bdir / "schema.dfdl.xsd").read_text(encoding="utf-8")
+
+    # Ambiguous match fails unless replace_all=True
+    amb = tools["patch_build_file"].invoke(
+        {
+            "relative_path": "schema.dfdl.xsd",
+            "old_text": "<xs:element",
+            "new_text": "<xsd:element",
+        }
+    )
+    assert "matched 3 times" in amb
+
+    res_all = tools["patch_build_file"].invoke(
+        {
+            "relative_path": "schema.dfdl.xsd",
+            "old_text": "<xs:element",
+            "new_text": "<xsd:element",
+            "replace_all": True,
+        }
+    )
+    assert "3 replacement(s)" in res_all
+
+    # Missing match and path escape are cleanly rejected
+    assert "not found" in tools["patch_build_file"].invoke(
+        {"relative_path": "schema.dfdl.xsd", "old_text": "NONEXISTENT", "new_text": "x"}
+    ).lower()
+    assert "escapes build_dir" in tools["patch_build_file"].invoke(
+        {"relative_path": "../escape.xsd", "old_text": "a", "new_text": "b"}
+    )
+
+
+def test_build_node_detects_existing_workspace_and_seeds_tdml_case_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bdir = tmp_path / "build" / "resumed"
+    bdir.mkdir(parents=True)
+    (bdir / "schema.dfdl.xsd").write_text("<xs:schema/>", encoding="utf-8")
+    (bdir / "dis_pdus.dfdl.xsd").write_text("<xs:schema id='pdus'/>", encoding="utf-8")
+    (bdir / "schema.dfdl.bin").write_bytes(b"\x00\x01\x02")
+    (bdir / "agent_tests.tdml").write_text(VALID_TDML, encoding="utf-8")
+
+    captured_prompt: list[str] = []
+
+    class _FakeAgent:
+        def invoke(self, payload: dict[str, Any]) -> dict[str, Any]:
+            captured_prompt.append(payload["messages"][0].content)
+            return {}
+
+    monkeypatch.setattr(nodes_mod, "create_deep_agent", lambda **kw: _FakeAgent())
+
+    build_node = nodes_mod.make_build_node(MagicMock(), DFDLKnowledgeBase([], []))
+    state = graph_mod.make_initial_state(spec_text="DIS spec", build_dir=bdir)
+    out = build_node(state)
+
+    assert len(captured_prompt) == 1
+    assert "Existing Files Already Present in build_dir" in captured_prompt[0]
+    assert "dis_pdus.dfdl.xsd" in captured_prompt[0]
+    assert "patch_build_file" in captured_prompt[0]
+    assert "schema.dfdl.bin" not in captured_prompt[0]
+    assert "1 positive, 1 negative cases" in captured_prompt[0]
+    assert out["previous_case_counts"] == (1, 1)
+
+
+def test_review_node_and_sample_conflict_hitl_flow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bdir = tmp_path / "build" / "r_conflict"
+    bdir.mkdir(parents=True)
+    schema_path = bdir / "schema.dfdl.xsd"
+    schema_path.write_text("<xs:schema/>", encoding="utf-8")
+    tdml_path = bdir / "agent_tests.tdml"
+    tdml_path.write_text(VALID_TDML, encoding="utf-8")
+    bad_sample = str(tmp_path / "samples" / "capture_v7.bin")
+
+    seen_prompts: list[str] = []
+    structured_mock = MagicMock()
+
+    def _invoke(msgs: list[Any]) -> ReviewDecision:
+        seen_prompts.append(msgs[1].content)
+        return ReviewDecision(
+            approved=False,
+            root_cause="Raw sample has unexpected 4-byte framing prefix.",
+            suspected_sample_mismatch=True,
+            sample_mismatch_reason="Capture starts with 0xdeadbeef framing not in ICD.",
+            mismatched_sample_paths=[bad_sample],
+            repair_instructions=["Verify whether capture includes transport framing."],
+        )
+
+    structured_mock.invoke.side_effect = _invoke
+    critic_mock = MagicMock()
+    critic_mock.with_structured_output.return_value = structured_mock
+
+    review_node = nodes_mod.make_review_node(
+        critic_mock,
+        DFDLKnowledgeBase([], []),
+        policy=GuardrailPolicy(min_positive_cases=1, min_negative_cases=1),
+    )
+
+    state = graph_mod.make_initial_state(spec_text="DIS v6 ICD", build_dir=bdir)
+    state["schema_path"] = str(schema_path)
+    state["tdml_path"] = str(tdml_path)
+    state["iteration"] = 1
+    state["last_run_report"] = {"overall_success": True}
+    state["sample_smoke_reports"] = [
+        {
+            "input_path": bad_sample,
+            "parse_success": False,
+            "roundtrip_checked": False,
+            "size_bytes": 16,
+            "failure_byte_offset": 0,
+            "error": "Parse Error: Assertion failed for protocolVersion == 6",
+            "hex_preview": "Header bytes 0..15 (of 16 total):\n  00000000: de ad be ef",
+            "parse_result": {
+                "diagnostics": [{"message": "Assertion failed for protocolVersion == 6"}]
+            },
+        }
+    ]
+
+    out = review_node(state)
+    # Critic prompt must include the sample error, diagnostics, and hex preview
+    assert "[SAMPLE_ERROR] Parse Error: Assertion failed for protocolVersion == 6" in seen_prompts[0]
+    assert "[SAMPLE_HEX]" in seen_prompts[0]
+    assert "de ad be ef" in seen_prompts[0]
+    # review_node sets status='sample_conflict' -> routes to sample_conflict_hitl
+    assert out["status"] == "sample_conflict"
+    assert graph_mod.route_after_review({**state, **out}) == "sample_conflict_hitl"
+
+    # 1. User chooses 'ignore' on an otherwise passing schema -> fast-retest ('test')
+    conflict_state = {**state, **out}
+    captured_payload: list[dict[str, Any]] = []
+
+    def _ignore(payload: dict[str, Any]) -> dict[str, Any]:
+        captured_payload.append(payload)
+        return {"action": "ignore"}
+
+    monkeypatch.setattr(nodes_mod, "interrupt", _ignore)
+    res_ignore = nodes_mod.sample_conflict_hitl_node(conflict_state)
+    assert captured_payload[0]["kind"] == "spec_sample_conflict"
+    assert res_ignore["ignored_sample_paths"] == [bad_sample]
+    assert res_ignore["status"] == "retest"
+    assert graph_mod.route_after_sample_conflict({**conflict_state, **res_ignore}) == "test"
+
+    # 2. User chooses 'guidance' -> dismisses conflict path and routes to 'build'
+    monkeypatch.setattr(
+        nodes_mod,
+        "interrupt",
+        lambda payload: {"action": "guidance", "guidance": "Strip 4-byte transport prefix"},
+    )
+    res_guidance = nodes_mod.sample_conflict_hitl_node(conflict_state)
+    assert res_guidance["status"] == "running"
+    assert res_guidance["human_guidance"] == "Strip 4-byte transport prefix"
+    assert bad_sample in res_guidance["sample_conflict_dismissed_paths"]
+    assert graph_mod.route_after_sample_conflict({**conflict_state, **res_guidance}) == "build"
+
+    # Dismissed conflict does NOT re-trigger sample_conflict on next review
+    dismissed_state = {**state, "sample_conflict_dismissed_paths": [bad_sample]}
+    out_after_dismiss = review_node(dismissed_state)
+    assert out_after_dismiss["status"] == "running"
+
+    # 3. User chooses 'abort' -> routes to '__end__'
+    monkeypatch.setattr(nodes_mod, "interrupt", lambda payload: {"action": "abort"})
+    res_abort = nodes_mod.sample_conflict_hitl_node(conflict_state)
+    assert res_abort["status"] == "aborted"
+    assert graph_mod.route_after_sample_conflict({**conflict_state, **res_abort}) == "__end__"
+
+
+def test_cli_spec_sample_conflict_interactive_and_non_interactive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _clear_env_keys(monkeypatch)
+
+    # Interactive prompt returns ignore with flagged paths
+    monkeypatch.setattr("builtins.input", lambda prompt: "i")
+    decision = cli_mod._prompt_hitl_decision(
+        {
+            "kind": "spec_sample_conflict",
+            "message": "Conflict detected.",
+            "sample_mismatch_reason": "Capture has UDP header.",
+            "flagged_paths": ["/samples/bad.bin"],
+            "failing_samples": [
+                {
+                    "input_path": "/samples/bad.bin",
+                    "size_bytes": 64,
+                    "error": "Left over data",
+                    "hex_preview": "  00000000: de ad be ef",
+                }
+            ],
+        }
+    )
+    assert decision == {"action": "ignore", "paths": ["/samples/bad.bin"]}
+
+    # Non-interactive mode warns and resumes with retry (does not hang or abort immediately)
+    resumed: list[Any] = []
+
+    class _ConflictGraph:
+        def invoke(self, inp: Any, config: dict[str, Any]) -> dict[str, Any]:
+            resumed.append(inp)
+            if len(resumed) == 1:
+                return {
+                    "__interrupt__": [
+                        SimpleNamespace(
+                            value={
+                                "kind": "spec_sample_conflict",
+                                "flagged_paths": ["/samples/bad.bin"],
+                                "sample_mismatch_reason": "Capture has UDP header.",
+                            }
+                        )
+                    ]
+                }
+            return {"status": "approved", "iteration": 1, "build_dir": str(tmp_path / "b_c")}
+
+    monkeypatch.setattr(cli_mod, "create_chat_model", lambda *a, **kw: MagicMock())
+    monkeypatch.setattr(cli_mod, "load_knowledge_base", lambda *a, **kw: DFDLKnowledgeBase([], []))
+    monkeypatch.setattr(cli_mod, "build_dfdl_graph", lambda **kw: _ConflictGraph())
+
+    rc = cli_mod.main(
+        [
+            "--spec",
+            "4-byte int",
+            "--builder-model",
+            "local-coder",
+            "--build-dir",
+            str(tmp_path / "b_c"),
+            "--no-tracing",
+            "--non-interactive",
+        ]
+    )
+    assert rc == 0
+    assert getattr(resumed[1], "resume", None) == {"action": "retry"}
+    err = capsys.readouterr().err
+    assert "Suspected spec-vs-sample conflict" in err
