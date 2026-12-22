@@ -27,7 +27,7 @@ dfdl_agent_author/
 │   │   ├── doc_tools.py         # Read-only reference doc catalog & LangChain tools
 │   │   ├── nodes.py             # build_node, test_node, review_node, hitl_node, tool factories
 │   │   ├── graph.py             # Compiled LangGraph state machine & routing
-│   │   └── cli.py               # Main CLI entrypoint (python -m agent.cli)
+│   │   └── cli.py               # Main CLI entrypoint (uv run python -m agent.cli)
 │   └── evals/
 │       ├── dataset_builder.py   # Leak-free EvalTask builder & hidden oracle TDML materializer
 │       └── run_evals.py         # Local & LangSmith held-out evaluation harness
@@ -40,57 +40,147 @@ dfdl_agent_author/
 │   ├── processed/               # rag_corpus.jsonl, eval_heldout.jsonl, eval_tasks.jsonl
 │   └── index/                   # Persisted DFDLKnowledgeBase index
 ├── build/                       # Ephemeral per-run schemas, parsers, traces (gitignored)
-└── env.example.txt              # Copy to .env
+├── docker/
+│   └── Dockerfile               # Container image with Python 3.14, uv, JRE, and Apache Daffodil
+├── .dockerignore                # Excludes secrets, .venv, build/, and raw submodule from Docker context
+├── ARCHITECTURE.md              # System architecture and subsystem design
+├── pyproject.toml               # Project metadata and direct Python dependencies
+├── uv.lock                      # Locked, reproducible dependency resolution for uv
+├── .python-version              # Pinned Python version (3.14)
+└── env_example.txt              # Environment template (copy to .env)
 ```
 
-## Prerequisites & Setup
+## Prerequisites & Environment Setup
 
-1. **Install Apache Daffodil CLI** (3.9.0+ recommended) and ensure `daffodil` is on your `PATH`, or point `DAFFODIL_BIN` / `--daffodil-bin` to the binary.
-2. **Create a Python virtual environment** (Python 3.11+) and install dependencies:
+### 1. Clone the Repository (with Submodule)
+
+The Apache Daffodil repository is configured as a read-only git submodule under `data/raw/daffodil` for building the RAG and evaluation corpus:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-
-# Core pipeline
-pip install langchain langgraph deepagents langsmith pydantic lxml python-dotenv
-
-# Model provider(s) you plan to use
-pip install langchain-openai          # Local llama.cpp / vLLM / Ollama or OpenAI
-pip install langchain-google-genai    # Google Gemini (google_genai:...)
-pip install langchain-anthropic       # Anthropic Claude (anthropic:...)
-
-# Reference document extraction (--docs-dir)
-pip install pdfplumber pypdf python-docx beautifulsoup4
-
-# Optional: vector search + unit tests
-pip install faiss-cpu pytest
+git clone --recurse-submodules <repository-url>
+cd dfdl_agent_author
 ```
 
-3. **Configure `.env`**:
+If you already cloned without `--recurse-submodules`, initialize it with:
 
 ```bash
-cp env.example.txt .env
+git submodule update --init --recursive
 ```
 
-Edit `.env` with your model provider, Daffodil binary path, and optional LangSmith credentials. Configuration precedence is: **CLI flags > existing shell environment > `.env` file**.
+### 2. Install Java & Apache Daffodil CLI
 
-- **Local OpenAI-compatible server** (llama.cpp, vLLM, Ollama): set `DFDL_BUILDER_MODEL`, `DFDL_CRITIC_MODEL`, `DFDL_BASE_URL=http://localhost:8080/v1`, and `OPENAI_API_KEY=local-not-needed`.
-- **Cloud provider**: comment out `DFDL_BASE_URL` / `OPENAI_BASE_URL` and use LangChain's `provider:model` format with an underscore (for example `DFDL_BUILDER_MODEL=google_genai:gemini-2.5-flash` with `GOOGLE_API_KEY=...`, or `openai:gpt-4o` with `OPENAI_API_KEY=...`).
+Apache Daffodil runs on the JVM (Java 17+ recommended for Daffodil 4.x; 3.9.0+ supported). Download a binary release from [Apache Daffodil Releases](https://daffodil.apache.org/releases/), extract it, and add its `bin/` directory to your `PATH` (or set `DAFFODIL_BIN` in `.env`):
+
+```bash
+# Example: install Apache Daffodil 4.3.1 into /opt/daffodil
+curl -fsSL https://archive.apache.org/dist/daffodil/4.3.1/bin/apache-daffodil-4.3.1-bin.tgz \
+  | tar -xz -C /opt
+export PATH="/opt/apache-daffodil-4.3.1-bin/bin:$PATH"
+
+daffodil --version
+```
+
+### 3. Pull Python Dependencies with `uv`
+
+This project manages its Python runtime (pinned to Python 3.14 via `.python-version`), virtual environment (`.venv/`), and dependencies with [`uv`](https://docs.astral.sh/uv/) using `pyproject.toml` and `uv.lock`.
+
+Install `uv` if you do not already have it:
+
+```bash
+# Linux / macOS
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Sync the project environment from the lockfile:
+
+```bash
+uv sync
+```
+
+What `uv sync` does automatically:
+- Downloads and configures Python `3.14` (if not already present on your system) per `.python-version` and `requires-python = ">=3.14"`.
+- Creates `.venv/` and installs the exact pinned versions recorded in `uv.lock` — including `langchain`, `langchain-core`, `langchain-openai`, `deepagents`, `pydantic`, `lxml`, `dotenv`, `pdfplumber`, `pypdf`, `python-docx`, `beautifulsoup4`, and `pytest`.
+- Installs the workspace in editable mode so `uv run` can import `agent`, `daffodil`, and `evals` directly without extra path setup.
+
+Use `uv sync --locked` in CI or production environments to guarantee `uv.lock` is never modified during installation.
+
+#### Optional Model Providers & Extras
+
+`langchain-openai` (used for both OpenAI and local OpenAI-compatible servers such as llama.cpp, vLLM, and Ollama) is included by default. If you use other cloud LLM providers or FAISS vector retrieval, add them with `uv add` (which updates `pyproject.toml` and `uv.lock`) or pass them transiently via `uv run --with`:
+
+```bash
+# Google Gemini (google_genai:...)
+uv add langchain-google-genai
+
+# Anthropic Claude (anthropic:...)
+uv add langchain-anthropic
+
+# Optional FAISS hybrid vector search
+uv add faiss-cpu
+```
+
+> **Tip:** Prefix commands with `uv run` (for example `uv run python -m agent.cli ...` or `uv run pytest tests/`) to execute inside `.venv` automatically, or activate the environment manually with `source .venv/bin/activate`.
+
+### 4. Configure `.env`
+
+Copy the template file and edit it for your environment:
+
+```bash
+cp env_example.txt .env
+```
+
+Configuration precedence is: **CLI flags > existing shell environment > `.env` file** (`.env` is gitignored so credentials are never committed).
+
+#### Model Provider Settings
+
+- **Local OpenAI-compatible server** (`llama.cpp`, `vLLM`, `Ollama`):
+  ```dotenv
+  DFDL_BUILDER_MODEL=qwen2.5-coder-32b
+  DFDL_CRITIC_MODEL=qwen2.5-coder-32b
+  DFDL_BASE_URL=http://localhost:8080/v1
+  OPENAI_API_KEY=local-not-needed
+  ```
+- **Cloud provider** (Google Gemini, OpenAI, Anthropic): comment out `DFDL_BASE_URL` and `OPENAI_BASE_URL`, then use LangChain's `provider:model` format with an underscore:
+  ```dotenv
+  # Google Gemini (requires `uv add langchain-google-genai`)
+  DFDL_BUILDER_MODEL=google_genai:gemini-2.5-flash
+  DFDL_CRITIC_MODEL=google_genai:gemini-2.5-flash
+  GOOGLE_API_KEY=your_key_here
+
+  # Or OpenAI
+  # DFDL_BUILDER_MODEL=openai:gpt-4o
+  # DFDL_CRITIC_MODEL=openai:gpt-4o-mini
+  # OPENAI_API_KEY=sk-...
+
+  # Or Anthropic (requires `uv add langchain-anthropic`)
+  # DFDL_BUILDER_MODEL=anthropic:claude-sonnet-4-20250514
+  # ANTHROPIC_API_KEY=sk-ant-...
+  ```
+
+#### Daffodil, LangSmith & Default Input Settings
+
+- **Apache Daffodil & JVM**: set `DAFFODIL_BIN` (defaults to `daffodil` on `PATH`), optional `DAFFODIL_CLASSPATH`, and `DAFFODIL_JAVA_OPTS` (for example `-Xmx4g` for large schemas).
+- **LangSmith Tracing** (optional): set `LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY=...`, and `LANGSMITH_PROJECT=dfdl-agent-author` (or pass `--no-tracing` to disable per run).
+- **Default Paths** (optional, merged with CLI flags): `DFDL_SKILLS`, `DFDL_DOCS_DIRS`, `DFDL_TEST_DATA_DIRS`, and `DFDL_TEST_DATA_ROUNDTRIP=true`.
+
+### 5. Verify Your Setup
+
+```bash
+daffodil --version
+uv run pytest tests/
+```
 
 ## Building the DFDL RAG & Evaluation Corpus
 
-Add Apache Daffodil as a read-only git submodule, split its TDML corpus into leak-free RAG (80%) and held-out evaluation (20%) sets, and build the index:
+Once `data/raw/daffodil` is populated via git submodules, split its TDML corpus into leak-free RAG (80%) and held-out evaluation (20%) sets, and build the BM25 index:
 
 ```bash
-git submodule add https://github.com/apache/daffodil.git data/raw/daffodil
-
-PYTHONPATH=src python -m daffodil.tdml_parser \
+uv run python -m daffodil.tdml_parser \
   --daffodil-dir data/raw/daffodil \
   --out-dir data/processed \
   --eval-ratio 0.2
 
-PYTHONPATH=src python -m daffodil.rag \
+uv run python -m daffodil.rag \
   --corpus data/processed/rag_corpus.jsonl \
   --index-dir data/index
 ```
@@ -102,7 +192,7 @@ If you skip indexing, `agent.cli` falls back to loading `data/processed/rag_corp
 ### Minimal Inline Spec
 
 ```bash
-PYTHONPATH=src python -m agent.cli \
+uv run python -m agent.cli \
   --spec "4-byte big-endian unsigned int length followed by UTF-8 payload" \
   --root-element Packet
 ```
@@ -110,7 +200,7 @@ PYTHONPATH=src python -m agent.cli \
 ### Full Spec with Reference Docs, Skills, Locked TDML, and Raw Sample Data
 
 ```bash
-PYTHONPATH=src python -m agent.cli \
+uv run python -m agent.cli \
   --spec-file specs/header.md \
   --root-element Header \
   --docs-dir ./specs/icd_pdfs \
@@ -155,12 +245,98 @@ daffodil unparse -s build/<run_id>/schema.dfdl.xsd -r Header out.xml -o roundtri
 diff -s ./samples/capture_01.bin roundtrip.bin
 ```
 
+## Deploying with Docker
+
+A ready-to-build image definition lives at `docker/Dockerfile` (paired with `.dockerignore` in the repository root). It bundles Python 3.14, all `uv`-locked dependencies from `pyproject.toml` / `uv.lock`, a headless Java runtime, and the Apache Daffodil CLI into a single reproducible container.
+
+> **Optional providers:** If you use Google Gemini, Anthropic Claude, or FAISS (`langchain-google-genai`, `langchain-anthropic`, `faiss-cpu`), run `uv add <package>` before building so the package is captured in `pyproject.toml` and `uv.lock`.
+
+### 1. Build the Image
+
+Run `docker build` from the repository root so `docker/Dockerfile` can read `pyproject.toml`, `uv.lock`, `.python-version`, and `src/`:
+
+```bash
+docker build -f docker/Dockerfile -t dfdl-agent-author:latest .
+
+# Optionally pin a different Apache Daffodil release
+docker build -f docker/Dockerfile \
+  --build-arg DAFFODIL_VERSION=4.2.0 \
+  -t dfdl-agent-author:latest .
+```
+
+To bake a pre-built RAG index directly into the image instead of mounting it at runtime, uncomment `COPY data/index ./data/index` in `docker/Dockerfile`.
+
+### 2. Run the Container
+
+Pass credentials at runtime via `--env-file .env` (never bake `.env` into the image), mount `build/` read-write to collect generated schemas/TDML suites, and mount reference docs, skills, raw samples, or a pre-built RAG index as read-only (`:ro`). If your local `.env` sets a host-specific `DAFFODIL_BIN` path, override it with `-e DAFFODIL_BIN=daffodil` (or `--daffodil-bin daffodil`).
+
+```bash
+# Interactive run (supports terminal HITL prompts with -it)
+docker run --rm -it \
+  --env-file .env \
+  -v "$(pwd)/build:/app/build" \
+  -v "$(pwd)/specs:/app/specs:ro" \
+  -v "$(pwd)/samples:/app/samples:ro" \
+  -v "$(pwd)/data/index:/app/data/index:ro" \
+  dfdl-agent-author:latest \
+  --spec-file /app/specs/header.md \
+  --root-element Header \
+  --docs-dir /app/specs/icd_pdfs \
+  --test-data-dir /app/samples/valid_captures \
+  --roundtrip-test-data \
+  --max-iterations 5
+```
+
+#### Headless / CI Execution
+
+For non-interactive jobs or CI pipelines, drop `-it` and pass `--non-interactive` so the container exits cleanly instead of waiting for terminal input if HITL is triggered:
+
+```bash
+docker run --rm \
+  --env-file .env \
+  -v "$(pwd)/build:/app/build" \
+  -v "$(pwd)/data/index:/app/data/index:ro" \
+  dfdl-agent-author:latest \
+  --spec "4-byte big-endian unsigned int length followed by UTF-8 payload" \
+  --root-element Packet \
+  --non-interactive
+```
+
+#### Connecting to a Local LLM Server on the Host
+
+If your LLM server (`llama.cpp`, `vLLM`, or `Ollama`) runs on the Docker host at `localhost:8080`, `localhost` inside the container refers to the container itself. Map `host.docker.internal` and override `DFDL_BASE_URL` at runtime:
+
+```bash
+docker run --rm -it \
+  --add-host=host.docker.internal:host-gateway \
+  --env-file .env \
+  -e DFDL_BASE_URL=http://host.docker.internal:8080/v1 \
+  -v "$(pwd)/build:/app/build" \
+  -v "$(pwd)/data/index:/app/data/index:ro" \
+  dfdl-agent-author:latest \
+  --spec "4-byte big-endian unsigned int length followed by UTF-8 payload" \
+  --root-element Packet
+```
+
+#### Verifying the Container Image
+
+You can override `--entrypoint` to check Daffodil or run the unit test suite inside the built image:
+
+```bash
+docker run --rm --entrypoint daffodil dfdl-agent-author:latest --version
+
+docker run --rm \
+  --entrypoint pytest \
+  -v "$(pwd)/tests:/app/tests:ro" \
+  dfdl-agent-author:latest tests/
+```
+
 ## Running Evaluations
 
 Generate leak-free held-out benchmark tasks from `data/processed/eval_heldout.jsonl`:
 
 ```bash
-PYTHONPATH=src python -m evals.dataset_builder \
+uv run python -m evals.dataset_builder \
   --heldout data/processed/eval_heldout.jsonl \
   --out data/processed/eval_tasks.jsonl \
   --require-negatives \
@@ -172,5 +348,5 @@ Then run either the local evaluation suite (`evals.run_evals.run_eval_suite`, wh
 ## Running Unit Tests
 
 ```bash
-PYTHONPATH=src pytest tests/
+uv run pytest tests/
 ```
