@@ -66,7 +66,7 @@ dfdl_agent_author/
 The Apache Daffodil repository is configured as a read-only git submodule under `data/raw/daffodil` for building the RAG and evaluation corpus:
 
 ```bash
-git clone --recurse-submodules <repository-url>
+git clone --recurse-submodules https://github.com/kiltlifter/dfdl_agent_author.git
 cd dfdl_agent_author
 ```
 
