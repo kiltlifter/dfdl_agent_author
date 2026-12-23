@@ -4,12 +4,12 @@
 
 ## Features
 
-- **Iterative Build-Test-Review Loop**: A Deep Agents builder authors `.dfdl.xsd` and `.tdml` files inside an isolated ephemeral `build/<run_id>/` directory, compiles and tests them interactively with Apache Daffodil, and hands off to a deterministic `test_node` and guardrail-enforced `review_node`.
-- **Anti-Reward-Hacking Guardrails**: Enforces positive and negative TDML coverage, `ignoreUnexpectedWarnings="false"`, non-trivial expected error assertions, round-trip parsing/unparsing, anti-deletion across iterations, and SHA-256 tamper checks on read-only `--locked-tdml` suites.
+- **Iterative Build-Test-Review Loop**: A Deep Agents builder authors and incrementally patches (`.dfdl.xsd`, `.tdml`) inside an isolated `build/<run_id>/` directory—automatically resuming pre-existing workspaces—compiles and tests interactively with Apache Daffodil, and hands off to a deterministic `test_node` and guardrail-enforced `review_node`.
+- **Anti-Reward-Hacking Guardrails & HITL Checkpoints**: Enforces positive and negative TDML coverage, `ignoreUnexpectedWarnings="false"`, non-trivial expected error assertions, round-trip parsing/unparsing, cross-run anti-deletion, SHA-256 tamper checks on `--locked-tdml` suites, and three interactive HITL checkpoints (review artifact budget expansion, early spec-vs-sample conflict resolution, and max-iterations escalation).
 - **Dual-Collection DFDL RAG**: Mines Apache Daffodil's own `.tdml` corpus into separate **DFDL idiom examples** and **Schema Definition Error (SDE) anti-patterns** indexed with zero-dependency BM25 (plus optional FAISS hybrid RRF).
-- **Read-Only Reference Spec Reader**: Indexes `--docs-dir` folders containing PDFs (with `pdfplumber` table extraction + `pypdf` fallback), DOCX, HTML, Markdown, CSV, JSON, and XML files under strict size/read limits.
-- **Raw Capture Smoke Testing**: Parses (and optionally byte-compares round-trip unparsing for) raw `.bin`, `.dat`, and `.txt` files via `--test-data-dir` and `--roundtrip-test-data`.
-- **Deep Agents Skills & LangSmith Integration**: Imports local `SKILL.md` skills via `--skill`, loads `.env` defaults, traces runs to LangSmith, and runs offline or LangSmith-backed held-out evaluations.
+- **Read-Only Reference Spec Reader**: Indexes `--docs-dir` folders (up to 300 files) containing PDFs (with `pdfplumber` table extraction + `pypdf` fallback), DOCX, HTML, Markdown, CSV, JSON, XML, and XSD files under strict size/read limits.
+- **Raw Capture Smoke Testing & Hex Diagnostics**: Parses (and optionally byte-compares round-trip unparsing for) raw `.bin`, `.dat`, and `.txt` files via `--test-data-dir` and `--roundtrip-test-data`, attaching bounded hex+ASCII header and failure-offset previews on failures.
+- **Mixed-Provider Routing, Skills & LangSmith Integration**: Supports local OpenAI-compatible models, cloud providers, or mixed setups (e.g., local builder + Gemini critic), imports local `SKILL.md` skills via `--skill`, traces runs to LangSmith, and runs offline or LangSmith-backed held-out evaluations.
 
 ## Repository Layout
 
@@ -25,16 +25,25 @@ dfdl_agent_author/
 │   │   ├── config.py            # .env loader, AppSettings, LangSmith RunnableConfig builder
 │   │   ├── state.py             # LangGraph DFDLGraphState & ReviewDecision models
 │   │   ├── doc_tools.py         # Read-only reference doc catalog & LangChain tools
-│   │   ├── nodes.py             # build_node, test_node, review_node, hitl_node, tool factories
+│   │   ├── nodes.py             # build_node, test_node, review_node, HITL nodes, tool factories
 │   │   ├── graph.py             # Compiled LangGraph state machine & routing
 │   │   └── cli.py               # Main CLI entrypoint (uv run python -m agent.cli)
 │   └── evals/
 │       ├── dataset_builder.py   # Leak-free EvalTask builder & hidden oracle TDML materializer
 │       └── run_evals.py         # Local & LangSmith held-out evaluation harness
+├── scripts/
+│   └── setup_mavlink_example.py # Stdlib helper to populate example/specs and example/samples
+├── example/
+│   ├── prompt/
+│   │   └── MAVLINK_DFDL.md      # End-to-end MAVLink v1 prompt template (tracked)
+│   ├── specs/                   # Downloaded upstream specifications (gitignored)
+│   ├── samples/                 # Populated binary .bin test captures (gitignored)
+│   └── build/                   # Example run outputs (gitignored)
 ├── tests/
 │   ├── daffodil/                # test_runner.py, test_tdml_parser.py, test_rag.py, test_guardrails.py
 │   ├── agent/                   # test_agent.py, test_doc_tools.py
-│   └── evals/                   # test_evals.py
+│   ├── evals/                   # test_evals.py
+│   └── test_setup_mavlink_example.py
 ├── data/
 │   ├── raw/daffodil/            # Read-only Apache Daffodil git submodule
 │   ├── processed/               # rag_corpus.jsonl, eval_heldout.jsonl, eval_tasks.jsonl
@@ -189,9 +198,15 @@ uv run python -m daffodil.tdml_parser \
   --out-dir data/processed \
   --eval-ratio 0.2
 
-uv run python -m daffodil.rag \
+uv run python -m daffodil.rag build \
   --corpus data/processed/rag_corpus.jsonl \
   --index-dir data/index
+```
+
+You can also smoke-test queries directly against the saved index:
+
+```bash
+uv run python -m daffodil.rag query "choiceDispatchKey binary" --collection idiom_example -k 3
 ```
 
 If you skip indexing, `agent.cli` falls back to loading `data/processed/rag_corpus.jsonl` in memory (or runs with an empty knowledge base if neither exists).
@@ -226,19 +241,22 @@ uv run python -m agent.cli \
 | :--- | :--- | :--- |
 | `--spec` / `--spec-file` | — | Inline specification text or path to a spec file (one required) |
 | `--root-element` | — | DFDL root element name |
-| `--docs-dir` (repeatable) | `DFDL_DOCS_DIRS` | Read-only folders of PDF/DOCX/HTML/MD/TXT/CSV/JSON/XML reference specs |
+| `--docs-dir` (repeatable) | `DFDL_DOCS_DIRS` | Read-only folders of PDF/DOCX/HTML/MD/TXT/CSV/JSON/XML/XSD reference specs |
 | `--skill` (repeatable) | `DFDL_SKILLS` | `SKILL.md` file, single skill folder, or parent skills directory |
 | `--locked-tdml` (repeatable) | — | Read-only ground-truth `.tdml` suites enforced and SHA-256 verified |
 | `--test-data-dir` (repeatable) | `DFDL_TEST_DATA_DIRS` | Folders of raw `.bin`/`.dat`/`.txt` captures to smoke-test via `daffodil parse` |
 | `--roundtrip-test-data` | `DFDL_TEST_DATA_ROUNDTRIP` | Also run `daffodil unparse` and byte-compare raw sample outputs |
 | `--sample` (repeatable) | — | Inline sample input strings passed as authoring hints |
-| `--build-dir` | — | Ephemeral output directory (default: `build/run_<UTC_timestamp>`) |
+| `--build-dir` | — | Output directory (default: `build/run_<UTC_timestamp>`; resumes if already populated) |
+| `--max-iterations` | — | Maximum Build → Test → Review iterations before `hitl_node` pause (default: `5`) |
 | `--daffodil-bin` | `DAFFODIL_BIN` | Path to the Apache Daffodil CLI binary |
+| `--index-dir` / `--corpus` | — | Persisted RAG index dir (default: `data/index`) and fallback JSONL corpus |
 | `--builder-model` / `--critic-model` | `DFDL_BUILDER_MODEL` / `DFDL_CRITIC_MODEL` | LLM identifiers for the Build DeepAgent and Review Critic |
 | `--base-url` / `--api-key` | `DFDL_BASE_URL` / `OPENAI_API_KEY` | OpenAI-compatible endpoint and API key (local builder/default) |
 | `--critic-base-url` / `--critic-api-key` | `DFDL_CRITIC_BASE_URL` / — | Optional separate endpoint and API key for the Review Critic |
+| `--temperature` | — | Sampling temperature for the Build DeepAgent (default: `0.0`) |
 | `--langsmith-project` / `--no-tracing` | `LANGSMITH_PROJECT` / `LANGSMITH_TRACING` | Override LangSmith project or disable tracing for a run |
-| `--non-interactive` | — | Never block on HITL prompts (continues truncated on budget prompt; aborts on max-iterations pause) |
+| `--non-interactive` | — | Never block on HITL prompts (continues truncated on budget prompt, warns & retries on sample conflict, aborts on max-iterations pause) |
 | `--env-file` | — | Path to `.env` file (default: `.env`) |
 
 ### Human-in-the-Loop (HITL) & Outputs
@@ -249,7 +267,7 @@ Three interactive HITL checkpoints protect runs:
 - **Spec-vs-sample conflict check (`sample_conflict_hitl`)**: When raw `--test-data-dir` smoke tests fail, Daffodil attaches a bounded hex+ASCII header (and failure-offset) preview to the failure report. If the critic detects structural evidence that a capture itself contradicts the provided spec/ICD (e.g., extra framing bytes, wrong protocol version, truncation), the CLI pauses early and displays the hex preview so you can `[i]gnore` the mismatched sample(s) for this run, provide `[g]uidance` to adapt the schema, `[r]etry` as a schema bug, or `[q]uit` (under `--non-interactive`, it logs a warning and continues iterating).
 - **Max-iterations pause (`hitl_node`)**: If the schema is not approved within `--max-iterations`, the graph pauses and prompts you to `[r]etry` with guidance (adding 2 iterations), `[a]pprove`, or `[q]uit` (or aborts automatically with `--non-interactive`).
 
-On completion, the CLI prints a JSON summary to stdout (`status`, `iteration`, `build_dir`, `schema_path`, `tdml_path`, `skills_loaded`, `docs_dirs`, `sample_smoke_total`, `sample_smoke_passed`, `langsmith_project`) and exits `0` on `approved` or `1` otherwise.
+On completion, the CLI prints a JSON summary to stdout (`status`, `iteration`, `build_dir`, `schema_path`, `tdml_path`, `skills_loaded`, `docs_dirs`, `test_data_dirs`, `sample_smoke_total`, `sample_smoke_passed`, `last_failed_cases`, `review_feedback`, `langsmith_project`) and exits `0` on `approved` or `1` otherwise.
 
 You can run Daffodil directly against the generated schema:
 
@@ -282,7 +300,7 @@ To bake a pre-built RAG index directly into the image instead of mounting it at 
 
 ### 2. Run the Container
 
-Pass credentials at runtime via `--env-file .env` (never bake `.env` into the image), mount `build/` read-write to collect generated schemas/TDML suites, and mount reference docs, skills, raw samples, or a pre-built RAG index as read-only (`:ro`). If your local `.env` sets a host-specific `DAFFODIL_BIN` path, override it with `-e DAFFODIL_BIN=daffodil` (or `--daffodil-bin daffodil`).
+Pass credentials at runtime via `--env-file .env` (never bake `.env` into the image), mount `build/` read-write to collect generated schemas/TDML suites, and mount reference docs, skills, raw samples, or a pre-built RAG index as read-only (`:ro`). If your local `.env` sets a host-specific `DAFFODIL_BIN` path, override it with `-e DAFFODIL_BIN=/opt/daffodil/bin/daffodil` (or `--daffodil-bin daffodil`). On SELinux-enforcing Linux hosts (Fedora/RHEL/Rocky), append `:z` (or `:ro,z`) to each `-v` mount so the container can access mounted host directories.
 
 ```bash
 # Interactive run (supports terminal HITL prompts with -it)
@@ -332,6 +350,36 @@ docker run --rm -it \
   --root-element Packet
 ```
 
+### 3. End-to-End Example: MAVLink v1 (`example/`)
+
+To avoid checking large upstream specifications or binary `.bin` captures into git, `example/specs/`, `example/samples/`, and `example/build/` are gitignored while `example/prompt/MAVLINK_DFDL.md` and `scripts/setup_mavlink_example.py` are tracked.
+
+After building the Docker image, populate `example/specs/` (official `serialization.html`, `minimal.xml`, `common.xml`) and `example/samples/` (CRC-16-verified raw MAVLink v1 `.bin` frames extracted from a public `.tlog`, with local CRC-verified fallback synthesis if offline):
+
+```bash
+# 1. Populate example/specs and example/samples (stdlib-only Python, no extra deps)
+python3 scripts/setup_mavlink_example.py --clean
+
+# 2. Run the containerized agent against the MAVLink v1 example
+docker run --rm -it \
+  --env-file .env \
+  -e DAFFODIL_BIN=/opt/daffodil/bin/daffodil \
+  -v "$(pwd)/example/build:/app/build:z" \
+  -v "$(pwd)/example/prompt:/app/example/prompt:ro,z" \
+  -v "$(pwd)/example/specs:/app/example/specs:ro,z" \
+  -v "$(pwd)/example/samples:/app/example/samples:ro,z" \
+  -v "$(pwd)/data/index:/app/data/index:ro,z" \
+  dfdl-agent-author:latest \
+  --spec-file /app/example/prompt/MAVLINK_DFDL.md \
+  --docs-dir /app/example/specs \
+  --root-element MAVLinkPacket \
+  --test-data-dir /app/example/samples \
+  --roundtrip-test-data \
+  --max-iterations 5
+```
+
+Pass `--tlog /path/to/local.tlog` to extract real frames from your own capture, or `--skip-tlog-download` to generate CRC-verified `.bin` packets locally without fetching a `.tlog`.
+
 #### Verifying the Container Image
 
 You can override `--entrypoint` to check Daffodil or run the unit test suite inside the built image:
@@ -363,4 +411,7 @@ Then run either the local evaluation suite (`evals.run_evals.run_eval_suite`, wh
 
 ```bash
 uv run pytest tests/
+
+# Offline / without LangSmith network access:
+LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false uv run pytest tests/
 ```

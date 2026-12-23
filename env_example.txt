@@ -32,8 +32,8 @@ OPENAI_API_KEY=local-not-needed
 # Example 3: Cloud providers for both builder & critic (comment out DFDL_BASE_URL / OPENAI_BASE_URL)
 # DFDL_BUILDER_MODEL=google_genai:gemini-2.5-flash
 # DFDL_CRITIC_MODEL=google_genai:gemini-2.5-pro
-# GOOGLE_API_KEY=
-# GEMINI_API_KEY=
+# GOOGLE_API_KEY=                   # primary Gemini key (set either GOOGLE_API_KEY or GEMINI_API_KEY)
+# GEMINI_API_KEY=                   # fallback alias used if GOOGLE_API_KEY is unset
 # DFDL_BUILDER_MODEL=openai:gpt-4o
 # DFDL_CRITIC_MODEL=openai:gpt-4o-mini
 # OPENAI_API_KEY=sk-...

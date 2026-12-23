@@ -115,7 +115,7 @@ Headless evaluation harnesses (`run_eval_suite` and `run_langsmith_eval`) set `a
 
 ### 3. Apache Daffodil Execution Layer (`src/daffodil/runner.py`)
 
-`DaffodilRunner` isolates every CLI call with `cwd=build_dir`, prepends `build_dir` (and optional custom classpath entries) to `DAFFODIL_CLASSPATH`, forwards `DAFFODIL_JAVA_OPTS`, and enforces per-command timeouts. Raw stdout/stderr is parsed into typed Pydantic v2 models (`CompileResult`, `TDMLTestResult`, `ParseResult`, `UnparseResult`, `SampleSmokeResult`, `DaffodilRunReport`) with regex-classified `Diagnostic` entries across seven categories:
+`DaffodilRunner` isolates every CLI call with `cwd=build_dir`, prepends `build_dir` (and optional custom classpath entries) to `DAFFODIL_CLASSPATH`, forwards `DAFFODIL_JAVA_OPTS`, and enforces per-command timeouts. Raw stdout/stderr is parsed into typed Pydantic v2 models (`CompileResult`, `TDMLTestResult`, `ParseResult`, `UnparseResult`, `SampleSmokeResult`—including `size_bytes`, `failure_byte_offset`, and bounded hex+ASCII `hex_preview` on failing captures plus `ignored_paths` filtering—and `DaffodilRunReport`) with regex-classified `Diagnostic` entries across seven categories:
 
 - `schema_definition_error` (SDE)
 - `schema_definition_warning` (SDW)
@@ -154,7 +154,7 @@ Prevents reward hacking by validating every agent-authored `.tdml` suite against
 | `max_read_chars` | 8,000 | Forces bounded paging per `read_reference_doc` call |
 | `max_pdf_pages_per_call` | 5 | Keeps dense bit-layout tables legible per read |
 
-PDFs are extracted with `pdfplumber` (preserving field tables as Markdown pipe tables) with per-page `pypdf` fallback; `.docx` uses `python-docx`; `.html`/`.htm` uses `BeautifulSoup` (stripping scripts/styles/nav and converting `<table>` elements to Markdown). Chunks are indexed with an in-memory BM25 scorer.
+PDFs are extracted with `pdfplumber` (preserving field tables as Markdown pipe tables) with per-page `pypdf` fallback; `.docx` uses `python-docx`; `.html`/`.htm` uses `BeautifulSoup` (stripping scripts/styles/nav and converting `<table>` elements to Markdown); plain text formats (`.md`, `.txt`, `.csv`, `.json`, `.xml`, `.xsd`) are ingested directly. Chunks are indexed with an in-memory BM25 scorer.
 
 ### 7. Offline & LangSmith Evaluation Harness (`src/evals/dataset_builder.py`, `src/evals/run_evals.py`)
 

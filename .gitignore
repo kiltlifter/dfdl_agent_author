@@ -83,5 +83,7 @@ specs/
 # Run specific configs
 tests/fixtures/
 
-# example
+# example (keep example/prompt/ tracked; ignore downloaded specs, samples, and build outputs)
 example/build/
+example/specs/
+example/samples/

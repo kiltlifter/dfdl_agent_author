@@ -366,7 +366,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--non-interactive",
         action="store_true",
-        help="Abort automatically instead of prompting if HITL interrupt is triggered.",
+        help=(
+            "Never block on HITL prompts (continues truncated on budget prompt, warns and "
+            "retries on spec-vs-sample conflict, aborts on max-iterations pause)."
+        ),
     )
     return parser.parse_args(argv)
 
