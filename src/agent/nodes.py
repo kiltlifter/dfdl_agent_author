@@ -21,6 +21,7 @@ import sys
 from typing import Any, Callable, Sequence
 
 from deepagents import FilesystemMiddleware, create_deep_agent
+from langchain.agents.middleware import ModelCallLimitMiddleware
 from langchain_core.exceptions import ModelRefusalError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -577,6 +578,7 @@ _VIRTUAL_FS_SYSTEM_PROMPT = (
 
 DEFAULT_REVIEW_MAX_SCHEMA_CHARS = 120_000
 DEFAULT_REVIEW_MAX_TDML_CHARS = 180_000
+DEFAULT_MAX_BUILD_MODEL_CALLS = 30
 
 CRITIC_SYSTEM_PROMPT = """You are a strict Apache Daffodil DFDL schema reviewer.
 Evaluate the schema files, TDML test suite, execution reports, and format specification
@@ -892,6 +894,7 @@ def make_build_node(
     timeout_sec: int = 60,
     escalate_warnings: bool = True,
     trace_tail_lines: int = 80,
+    max_build_model_calls: int = DEFAULT_MAX_BUILD_MODEL_CALLS,
     extra_tools: list[BaseTool] | None = None,
 ) -> Callable[[DFDLGraphState], dict[str, Any]]:
     """Build Node backed by ``deepagents.create_deep_agent``."""
@@ -939,7 +942,11 @@ def make_build_node(
                 FilesystemMiddleware(
                     tools=["ls", "read_file"],
                     system_prompt=_VIRTUAL_FS_SYSTEM_PROMPT,
-                )
+                ),
+                ModelCallLimitMiddleware(
+                    run_limit=max(1, int(max_build_model_calls)),
+                    exit_behavior="end",
+                ),
             ],
         }
         if skill_sources:
@@ -949,16 +956,27 @@ def make_build_node(
 
         iteration = state.get("iteration", 0) + 1
         previous_case_counts = state.get("previous_case_counts")
+        previous_case_fingerprints = state.get("previous_case_fingerprints")
         existing_entries: list[str] = []
         if iteration == 1:
             existing_entries = _summarize_existing_build_dir(build_dir)
-            if previous_case_counts is None and tdml_path.is_file():
+            if (
+                (previous_case_counts is None or previous_case_fingerprints is None)
+                and tdml_path.is_file()
+            ):
                 baseline = validate_tdml_guardrails(tdml_path)
-                if baseline.positive_count > 0 or baseline.negative_count > 0:
+                if previous_case_counts is None and (
+                    baseline.positive_count > 0 or baseline.negative_count > 0
+                ):
                     previous_case_counts = (
                         baseline.positive_count,
                         baseline.negative_count,
                     )
+                if previous_case_fingerprints is None and baseline.case_fingerprints:
+                    previous_case_fingerprints = {
+                        name: fp.model_dump(mode="json")
+                        for name, fp in baseline.case_fingerprints.items()
+                    }
 
         prompt_parts = [
             f"Iteration {iteration}/{state.get('max_iterations', 5)}",
@@ -1039,6 +1057,8 @@ def make_build_node(
         }
         if previous_case_counts is not None:
             result_update["previous_case_counts"] = previous_case_counts
+        if previous_case_fingerprints is not None:
+            result_update["previous_case_fingerprints"] = previous_case_fingerprints
         return result_update
 
     return build_node
@@ -1123,17 +1143,28 @@ def make_review_node(
     doc_catalog: DocCatalog | None = None,
     max_schema_chars: int = DEFAULT_REVIEW_MAX_SCHEMA_CHARS,
     max_tdml_chars: int = DEFAULT_REVIEW_MAX_TDML_CHARS,
+    skip_critic_on_compile_fail: bool = False,
 ) -> Callable[[DFDLGraphState], dict[str, Any]]:
     """Review Node: deterministic guardrails first, then structured LLM critic."""
     structured_critic = critic_model.with_structured_output(ReviewDecision)
 
     def review_node(state: DFDLGraphState) -> dict[str, Any]:
-        # 1. Deterministic TDML guardrails + locked-file SHA-256 verification
+        run_report = state.get("last_run_report") or {}
+        test_res = run_report.get("test_result") if isinstance(run_report, dict) else None
+        passed_case_names: set[str] = set()
+        if isinstance(test_res, dict):
+            for case in test_res.get("cases") or []:
+                if case.get("status") == "pass" and case.get("name"):
+                    passed_case_names.add(str(case["name"]))
+
+        # 1. Deterministic TDML guardrails + locked-file SHA-256 + per-case anti-gaming checks
         guardrail_report = validate_tdml_guardrails(
             state["tdml_path"],
             policy=policy,
             locked_snapshots=state.get("locked_snapshots"),
             previous_case_counts=state.get("previous_case_counts"),
+            previous_case_fingerprints=state.get("previous_case_fingerprints"),
+            passed_case_names=passed_case_names,
         )
 
         next_case_counts = (
@@ -1141,8 +1172,15 @@ def make_review_node(
             if guardrail_report.passed
             else state.get("previous_case_counts")
         )
+        next_case_fingerprints = (
+            {
+                name: fp.model_dump(mode="json")
+                for name, fp in guardrail_report.case_fingerprints.items()
+            }
+            if guardrail_report.passed
+            else state.get("previous_case_fingerprints")
+        )
 
-        run_report = state.get("last_run_report") or {}
         locked_reports = state.get("locked_run_reports") or []
         sample_reports = state.get("sample_smoke_reports") or []
         all_locked_passed = all(r.get("success", False) for r in locked_reports)
@@ -1171,9 +1209,53 @@ def make_review_node(
             return {
                 "last_guardrail_report": guardrail_report.model_dump(mode="json"),
                 "previous_case_counts": next_case_counts,
+                "previous_case_fingerprints": next_case_fingerprints,
                 "review_decision": decision.model_dump(mode="json"),
                 "review_feedback": feedback,
                 "error_history": history[-6:],
+                "automated_checks_passed": False,
+                "status": "running",
+            }
+
+        # Optional cost-saving short-circuit: when Daffodil compilation failed with explicit
+        # SDEs, feed deterministic diagnostics + SDE RAG directly back without spending a critic call
+        compile_res = run_report.get("compile_result") or {}
+        sde_errors = compile_res.get("sde_errors") or []
+        if (
+            skip_critic_on_compile_fail
+            and isinstance(compile_res, dict)
+            and compile_res.get("success") is False
+            and sde_errors
+        ):
+            sde_msgs = [str(e.get("message", "")).strip() for e in sde_errors[:5] if e.get("message")]
+            sde_query = " ".join(sde_msgs[:3])
+            sde_docs = kb.search_sde_antipatterns(sde_query, k=2) if sde_query else []
+            sde_hint = (
+                "\n\nRelevant Daffodil SDE Anti-Patterns:\n"
+                + "\n---\n".join(d.page_content[:800] for d in sde_docs)
+                if sde_docs
+                else ""
+            )
+            root_cause = f"Schema compilation failed with {len(sde_errors)} SDE(s): {sde_msgs[0]}"
+            decision = ReviewDecision(
+                approved=False,
+                root_cause=root_cause,
+                repair_instructions=[f"Fix SDE: {m}" for m in sde_msgs],
+            )
+            feedback = (
+                f"Root cause: {root_cause}\n"
+                + "\n".join(f"{i}. Fix SDE: {m}" for i, m in enumerate(sde_msgs, start=1))
+                + sde_hint
+            )
+            history.append(f"Iter {state.get('iteration', 0)}: {root_cause[:180]}")
+            return {
+                "last_guardrail_report": guardrail_report.model_dump(mode="json"),
+                "previous_case_counts": next_case_counts,
+                "previous_case_fingerprints": next_case_fingerprints,
+                "review_decision": decision.model_dump(mode="json"),
+                "review_feedback": feedback,
+                "error_history": history[-6:],
+                "automated_checks_passed": False,
                 "status": "running",
             }
 
@@ -1289,11 +1371,22 @@ def make_review_node(
                 + "\n"
             )
 
+        mutation_block = ""
+        if guardrail_report.mutated_failing_cases:
+            mut_lines = "\n".join(f"  - {m}" for m in guardrail_report.mutated_failing_cases)
+            mutation_block = (
+                "\nTDML Test Mutations Since Prior Round (AUDIT FOR REWARD HACKING — "
+                "reject if expectations were weakened to fit a buggy schema):\n"
+                + mut_lines
+                + "\n"
+            )
+
         formatted_reports = _format_review_reports(run_report, locked_reports, sample_reports)
         critic_prompt = (
             f"Format Specification:\n{state['spec_text']}\n"
             f"{docs_manifest_block}\n"
             f"Guardrails: {guardrail_report.to_review_feedback()}\n"
+            f"{mutation_block}"
             f"All Tests Passed: {tests_passed}\n\n"
             f"Execution Reports:\n{formatted_reports}\n\n"
             f"Schema Files (.dfdl.xsd):\n{artifacts.schema_text}\n\n"
@@ -1369,9 +1462,11 @@ def make_review_node(
         return {
             "last_guardrail_report": guardrail_report.model_dump(mode="json"),
             "previous_case_counts": next_case_counts,
+            "previous_case_fingerprints": next_case_fingerprints,
             "review_decision": decision.model_dump(mode="json"),
             "review_feedback": feedback,
             "error_history": history[-6:],
+            "automated_checks_passed": bool(guardrail_report.passed and tests_passed),
             "status": next_status,
             "review_max_schema_chars": schema_budget,
             "review_max_tdml_chars": tdml_budget,
@@ -1485,13 +1580,19 @@ def hitl_node(state: DFDLGraphState) -> dict[str, Any]:
         action = str(resume_payload.get("action", "abort")).lower()
         guidance = resume_payload.get("guidance")
         extra_iters = int(resume_payload.get("extra_iterations", 2))
+        override_reason = str(resume_payload.get("override_reason") or "").strip() or None
     else:
         action = "retry"
         guidance = str(resume_payload)
         extra_iters = 2
+        override_reason = None
 
     if action == "approve":
-        return {"status": "approved"}
+        return {
+            "status": "approved_with_override",
+            "human_override": True,
+            "override_reason": override_reason,
+        }
     if action == "retry":
         return {
             "status": "running",

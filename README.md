@@ -1,6 +1,6 @@
 # dfdl_agent_author
 
-`dfdl_agent_author` is a LangChain, LangGraph, and Deep Agents pipeline for authoring, iteratively testing, reviewing, and evaluating Apache Daffodil DFDL schemas (`.dfdl.xsd`) with positive and negative TDML test suites (`.tdml`).
+`dfdl_agent_author` is a LangChain, LangGraph, and Deep Agents pipeline for authoring, iteratively testing, and reviewing Apache Daffodil DFDL schemas (`.dfdl.xsd`) with positive and negative TDML test suites (`.tdml`).
 
 ## Features
 
@@ -9,7 +9,7 @@
 - **Dual-Collection DFDL RAG**: Mines Apache Daffodil's own `.tdml` corpus into separate **DFDL idiom examples** and **Schema Definition Error (SDE) anti-patterns** indexed with zero-dependency BM25 (plus optional FAISS hybrid RRF).
 - **Read-Only Reference Spec Reader**: Indexes `--docs-dir` folders (up to 300 files) containing PDFs (with `pdfplumber` table extraction + `pypdf` fallback), DOCX, HTML, Markdown, CSV, JSON, XML, and XSD files under strict size/read limits.
 - **Raw Capture Smoke Testing & Hex Diagnostics**: Parses (and optionally byte-compares round-trip unparsing for) raw `.bin`, `.dat`, and `.txt` files via `--test-data-dir` and `--roundtrip-test-data`, attaching bounded hex+ASCII header and failure-offset previews on failures.
-- **Mixed-Provider Routing, Skills & LangSmith Integration**: Supports local OpenAI-compatible models, cloud providers, or mixed setups (e.g., local builder + Gemini critic), imports local `SKILL.md` skills via `--skill`, traces runs to LangSmith, and runs offline or LangSmith-backed held-out evaluations.
+- **Mixed-Provider Routing, Skills & LangSmith Integration**: Supports local OpenAI-compatible models, cloud providers, or mixed setups (e.g., local builder + Gemini critic), imports local `SKILL.md` skills via `--skill`, and traces runs to LangSmith.
 
 ## Repository Layout
 
@@ -22,15 +22,13 @@ dfdl_agent_author/
 │   │   ├── rag.py               # Dual-collection BM25/FAISS DFDL knowledge base & RAG tools
 │   │   └── guardrails.py        # TDML coverage, warning, anti-deletion & SHA-256 checks
 │   ├── agent/
+│   │   ├── checkpointer.py      # Stdlib SQLite LangGraph checkpointer for durable --resume
 │   │   ├── config.py            # .env loader, AppSettings, LangSmith RunnableConfig builder
 │   │   ├── state.py             # LangGraph DFDLGraphState & ReviewDecision models
 │   │   ├── doc_tools.py         # Read-only reference doc catalog & LangChain tools
 │   │   ├── nodes.py             # build_node, test_node, review_node, HITL nodes, tool factories
 │   │   ├── graph.py             # Compiled LangGraph state machine & routing
 │   │   └── cli.py               # Main CLI entrypoint (uv run python -m agent.cli)
-│   └── evals/
-│       ├── dataset_builder.py   # Leak-free EvalTask builder & hidden oracle TDML materializer
-│       └── run_evals.py         # Local & LangSmith held-out evaluation harness
 ├── scripts/
 │   └── setup_mavlink_example.py # Stdlib helper to populate example/specs and example/samples
 ├── example/
@@ -42,11 +40,10 @@ dfdl_agent_author/
 ├── tests/
 │   ├── daffodil/                # test_runner.py, test_tdml_parser.py, test_rag.py, test_guardrails.py
 │   ├── agent/                   # test_agent.py, test_doc_tools.py
-│   ├── evals/                   # test_evals.py
 │   └── test_setup_mavlink_example.py
 ├── data/
 │   ├── raw/daffodil/            # Read-only Apache Daffodil git submodule
-│   ├── processed/               # rag_corpus.jsonl, eval_heldout.jsonl, eval_tasks.jsonl
+│   ├── processed/               # rag_corpus.jsonl
 │   └── index/                   # Persisted DFDLKnowledgeBase index
 ├── build/                       # Ephemeral per-run schemas, parsers, traces (gitignored)
 ├── docker/
@@ -63,7 +60,7 @@ dfdl_agent_author/
 
 ### 1. Clone the Repository (with Submodule)
 
-The Apache Daffodil repository is configured as a read-only git submodule under `data/raw/daffodil` for building the RAG and evaluation corpus:
+The Apache Daffodil repository is configured as a read-only git submodule under `data/raw/daffodil` for building the RAG corpus:
 
 ```bash
 git clone --recurse-submodules https://github.com/kiltlifter/dfdl_agent_author.git
@@ -109,7 +106,7 @@ uv sync
 What `uv sync` does automatically:
 - Downloads and configures Python `3.14` (if not already present on your system) per `.python-version` and `requires-python = ">=3.14"`.
 - Creates `.venv/` and installs the exact pinned versions recorded in `uv.lock` — including `langchain`, `langchain-core`, `langchain-openai`, `deepagents`, `pydantic`, `lxml`, `dotenv`, `pdfplumber`, `pypdf`, `python-docx`, `beautifulsoup4`, and `pytest`.
-- Installs the workspace in editable mode so `uv run` can import `agent`, `daffodil`, and `evals` directly without extra path setup.
+- Installs the workspace in editable mode so `uv run` can import `agent` and `daffodil` directly without extra path setup.
 
 Use `uv sync --locked` in CI or production environments to guarantee `uv.lock` is never modified during installation.
 
@@ -188,15 +185,15 @@ daffodil --version
 uv run pytest tests/
 ```
 
-## Building the DFDL RAG & Evaluation Corpus
+## Building the DFDL RAG Corpus
 
-Once `data/raw/daffodil` is populated via git submodules, split its TDML corpus into leak-free RAG (80%) and held-out evaluation (20%) sets, and build the BM25 index:
+Once `data/raw/daffodil` is populated via git submodules, extract Apache Daffodil's TDML corpus into `data/processed/rag_corpus.jsonl` and build the BM25 index:
 
 ```bash
 uv run python -m daffodil.tdml_parser \
   --daffodil-dir data/raw/daffodil \
   --out-dir data/processed \
-  --eval-ratio 0.2
+  --eval-ratio 0.0
 
 uv run python -m daffodil.rag build \
   --corpus data/processed/rag_corpus.jsonl \
@@ -239,7 +236,8 @@ uv run python -m agent.cli \
 
 | Flag | `.env` Equivalent | Description |
 | :--- | :--- | :--- |
-| `--spec` / `--spec-file` | — | Inline specification text or path to a spec file (one required) |
+| `--spec` / `--spec-file` | — | Inline specification text or path to a spec file (your prompt to the agent) (required unless `--resume` is used) |
+| `--resume` / `--thread-id` | — | Resume a paused/interrupted run from `<build_dir>/.checkpoints.sqlite` (optional explicit `thread_id`) |
 | `--root-element` | — | DFDL root element name |
 | `--docs-dir` (repeatable) | `DFDL_DOCS_DIRS` | Read-only folders of PDF/DOCX/HTML/MD/TXT/CSV/JSON/XML/XSD reference specs |
 | `--skill` (repeatable) | `DFDL_SKILLS` | `SKILL.md` file, single skill folder, or parent skills directory |
@@ -249,6 +247,7 @@ uv run python -m agent.cli \
 | `--sample` (repeatable) | — | Inline sample input strings passed as authoring hints |
 | `--build-dir` | — | Output directory (default: `build/run_<UTC_timestamp>`; resumes if already populated) |
 | `--max-iterations` | — | Maximum Build → Test → Review iterations before `hitl_node` pause (default: `5`) |
+| `--max-build-calls` | `DFDL_MAX_BUILD_CALLS` | Max inner LLM calls per Build turn via `ModelCallLimitMiddleware` (default: `30`) |
 | `--daffodil-bin` | `DAFFODIL_BIN` | Path to the Apache Daffodil CLI binary |
 | `--index-dir` / `--corpus` | — | Persisted RAG index dir (default: `data/index`) and fallback JSONL corpus |
 | `--builder-model` / `--critic-model` | `DFDL_BUILDER_MODEL` / `DFDL_CRITIC_MODEL` | LLM identifiers for the Build DeepAgent and Review Critic |
@@ -259,15 +258,24 @@ uv run python -m agent.cli \
 | `--non-interactive` | — | Never block on HITL prompts (continues truncated on budget prompt, warns & retries on sample conflict, aborts on max-iterations pause) |
 | `--env-file` | — | Path to `.env` file (default: `.env`) |
 
-### Human-in-the-Loop (HITL) & Outputs
+### Human-in-the-Loop (HITL), Durable Checkpoints & Outputs
+
+Every CLI run persists its LangGraph state to `<build_dir>/.checkpoints.sqlite` using a zero-dependency SQLite checkpointer (`SqliteCheckpointSaver`). If the process or container exits while paused at any HITL prompt (or crashes mid-run), resume the exact checkpointed thread without losing iteration count, failure history, expanded budgets, or ignored sample lists:
+
+```bash
+uv run python -m agent.cli --resume build/<run_id>
+```
 
 Three interactive HITL checkpoints protect runs:
 
-- **Review budget check (`review_node`)**: If the generated `.dfdl.xsd` files or `.tdml` suite exceed the default critic review character budgets (`30,000` / `15,000` chars), the CLI pauses and lets you `[e]xpand` the budget to review the full files, `[c]ontinue` with truncated excerpts, or `[q]uit` (under `--non-interactive`, it automatically continues truncated and logs a warning to `stderr`).
+- **Review budget check (`review_node`)**: If the generated `.dfdl.xsd` files or `.tdml` suite exceed the default critic review character budgets (`120,000` / `180,000` chars), the CLI pauses and lets you `[e]xpand` the budget to review the full files, `[c]ontinue` with truncated excerpts, or `[q]uit` (under `--non-interactive`, it automatically continues truncated and logs a warning to `stderr`).
 - **Spec-vs-sample conflict check (`sample_conflict_hitl`)**: When raw `--test-data-dir` smoke tests fail, Daffodil attaches a bounded hex+ASCII header (and failure-offset) preview to the failure report. If the critic detects structural evidence that a capture itself contradicts the provided spec/ICD (e.g., extra framing bytes, wrong protocol version, truncation), the CLI pauses early and displays the hex preview so you can `[i]gnore` the mismatched sample(s) for this run, provide `[g]uidance` to adapt the schema, `[r]etry` as a schema bug, or `[q]uit` (under `--non-interactive`, it logs a warning and continues iterating).
-- **Max-iterations pause (`hitl_node`)**: If the schema is not approved within `--max-iterations`, the graph pauses and prompts you to `[r]etry` with guidance (adding 2 iterations), `[a]pprove`, or `[q]uit` (or aborts automatically with `--non-interactive`).
+- **Max-iterations pause (`hitl_node`)**: If the schema is not approved within `--max-iterations`, the graph pauses and prompts you to `[r]etry` with guidance (adding 2 iterations), `[a]pprove with override` (recording `"status": "approved_with_override"`, `"human_override": true`, and an optional override reason so manual overrides never masquerade as clean passes), or `[q]uit` (or aborts automatically with `--non-interactive`).
 
-On completion, the CLI prints a JSON summary to stdout (`status`, `iteration`, `build_dir`, `schema_path`, `tdml_path`, `skills_loaded`, `docs_dirs`, `test_data_dirs`, `sample_smoke_total`, `sample_smoke_passed`, `last_failed_cases`, `review_feedback`, `langsmith_project`) and exits `0` on `approved` or `1` otherwise.
+On completion, the CLI prints a JSON summary to stdout (`status`, `thread_id`, `iteration`, `build_dir`, `schema_path`, `tdml_path`, `automated_checks_passed`, `human_override`, `override_reason`, `ignored_sample_paths`, `skills_loaded`, `docs_dirs`, `test_data_dirs`, `sample_smoke_total`, `sample_smoke_passed`, `last_failed_cases`, `review_feedback`, `langsmith_project`) and exits:
+- **`0`** on clean automated + critic `approved`
+- **`2`** on manual `approved_with_override`
+- **`1`** on `aborted` / failure
 
 You can run Daffodil directly against the generated schema:
 
@@ -392,20 +400,6 @@ docker run --rm \
   -v "$(pwd)/tests:/app/tests:ro" \
   dfdl-agent-author:latest tests/
 ```
-
-## Running Evaluations
-
-Generate leak-free held-out benchmark tasks from `data/processed/eval_heldout.jsonl`:
-
-```bash
-uv run python -m evals.dataset_builder \
-  --heldout data/processed/eval_heldout.jsonl \
-  --out data/processed/eval_tasks.jsonl \
-  --require-negatives \
-  --limit 25
-```
-
-Then run either the local evaluation suite (`evals.run_evals.run_eval_suite`, which writes `build/<eval_run_id>/eval_report.json`) or sync tasks to LangSmith and run an experiment (`sync_tasks_to_langsmith_dataset` + `run_langsmith_eval`).
 
 ## Running Unit Tests
 

@@ -76,6 +76,7 @@ class DFDLGraphState(TypedDict, total=False):
     status: Literal[
         "running",
         "approved",
+        "approved_with_override",
         "failed",
         "hitl_paused",
         "sample_conflict",
@@ -89,6 +90,7 @@ class DFDLGraphState(TypedDict, total=False):
     sample_smoke_reports: list[dict[str, Any]]
     last_guardrail_report: dict[str, Any] | None
     previous_case_counts: tuple[int, int] | None
+    previous_case_fingerprints: dict[str, dict[str, Any]] | None
     last_failed_cases: list[str]
     error_history: list[str]
 
@@ -96,6 +98,10 @@ class DFDLGraphState(TypedDict, total=False):
     review_decision: dict[str, Any] | None
     review_feedback: str
     human_guidance: str | None
+    automated_checks_passed: bool
+    human_override: bool
+    override_reason: str | None
+    allow_hitl: bool
     allow_budget_hitl: bool
     allow_sample_conflict_hitl: bool
     ignored_sample_paths: list[str]

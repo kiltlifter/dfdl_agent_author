@@ -13,12 +13,13 @@ from __future__ import annotations
 from collections import Counter
 import hashlib
 from pathlib import Path
-from typing import Literal, Sequence
+import re
+from typing import Any, Literal, Sequence
 
 from lxml import etree
 from pydantic import BaseModel, Field
 
-from daffodil.tdml_parser import parse_tdml_file
+from daffodil.tdml_parser import TDMLSuiteRecord, TDMLTestCase, parse_tdml_file
 
 
 # ---------------------------------------------------------------------------
@@ -48,6 +49,19 @@ class GuardrailViolation(BaseModel):
     case_name: str | None = None
 
 
+class CaseFingerprint(BaseModel):
+    """Per-test-case fingerprint used to detect silent swapping or weakening across rounds."""
+
+    name: str
+    polarity: Literal["positive", "negative"]
+    case_type: Literal["parser", "unparser"]
+    round_trip: str = "onePass"
+    document_hash: str
+    expected_hash: str
+    expected_preview: str = ""
+    passed_previously: bool = False
+
+
 class GuardrailReport(BaseModel):
     """Aggregate result returned to the LangGraph Review Node."""
 
@@ -58,6 +72,8 @@ class GuardrailReport(BaseModel):
     non_sde_negative_count: int = 0
     locked_files_verified: int = 0
     violations: list[GuardrailViolation] = Field(default_factory=list)
+    case_fingerprints: dict[str, CaseFingerprint] = Field(default_factory=dict)
+    mutated_failing_cases: list[str] = Field(default_factory=list)
 
     @property
     def blockers(self) -> list[GuardrailViolation]:
@@ -204,6 +220,69 @@ def _inspect_raw_tdml_xml(
     return suite_ignore_warnings, suite_ignore_val_errors, violations
 
 
+_WS_RE = re.compile(r"\s+")
+
+
+def _normalize_text(text: str) -> str:
+    return _WS_RE.sub(" ", text).strip()
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def build_case_fingerprint(
+    case: TDMLTestCase,
+    *,
+    passed_previously: bool = False,
+) -> CaseFingerprint:
+    """Compute a deterministic fingerprint of a TDML test case's input and expected outcome."""
+    doc_payload = "\n".join(
+        f"{p.part_type}:{_normalize_text(p.content)}" for p in case.document_parts
+    )
+    if case.polarity == "positive":
+        expected_payload = _normalize_text(case.expected_infoset_xml or "")
+        expected_preview = expected_payload[:180]
+    else:
+        errs = sorted(
+            _normalize_text(e)
+            for e in (*case.expected_errors, *case.expected_validation_errors)
+            if e and e.strip()
+        )
+        expected_payload = "|".join(errs)
+        expected_preview = "; ".join(errs)[:180]
+
+    return CaseFingerprint(
+        name=case.name,
+        polarity=case.polarity,
+        case_type=case.case_type,
+        round_trip=case.round_trip,
+        document_hash=_sha256_text(doc_payload),
+        expected_hash=_sha256_text(expected_payload),
+        expected_preview=expected_preview,
+        passed_previously=passed_previously,
+    )
+
+
+def build_suite_fingerprints(
+    suite: TDMLSuiteRecord,
+    *,
+    passed_case_names: set[str] | None = None,
+    previous_fingerprints: dict[str, CaseFingerprint] | None = None,
+) -> dict[str, CaseFingerprint]:
+    """Build ``{case_name: CaseFingerprint}`` carrying forward prior ``passed_previously`` flags."""
+    passed_now = passed_case_names or set()
+    prev_map = previous_fingerprints or {}
+    out: dict[str, CaseFingerprint] = {}
+    for case in suite.test_cases:
+        if not case.name:
+            continue
+        prev = prev_map.get(case.name)
+        was_passed = bool(prev and prev.passed_previously) or (case.name in passed_now)
+        out[case.name] = build_case_fingerprint(case, passed_previously=was_passed)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Main Guardrail Evaluator
 # ---------------------------------------------------------------------------
@@ -215,6 +294,8 @@ def validate_tdml_guardrails(
     policy: GuardrailPolicy | None = None,
     locked_snapshots: dict[str, str] | None = None,
     previous_case_counts: tuple[int, int] | None = None,
+    previous_case_fingerprints: dict[str, CaseFingerprint | dict[str, Any]] | None = None,
+    passed_case_names: set[str] | None = None,
 ) -> GuardrailReport:
     """Validate an agent-authored ``.tdml`` suite and any locked TDML hashes.
 
@@ -224,6 +305,10 @@ def validate_tdml_guardrails(
         locked_snapshots: Optional ``{path: sha256}`` map from ``snapshot_locked_files``.
         previous_case_counts: Optional ``(prev_positive, prev_negative)`` from the prior
             iteration to flag test-case deletion / reward hacking.
+        previous_case_fingerprints: Optional ``{case_name: CaseFingerprint}`` map from prior
+            iterations to detect deleted/renamed cases, tampered passing cases, and mutated
+            failing cases.
+        passed_case_names: Optional set of case names that passed in the current Daffodil run.
     """
     active_policy = policy or GuardrailPolicy()
     resolved_tdml = Path(tdml_path).resolve()
@@ -418,7 +503,93 @@ def validate_tdml_guardrails(
                     )
                 )
 
-    # 6. Anti-deletion check across iterations
+    # 6. Anti-deletion & anti-gaming checks across iterations
+    prev_fp_map: dict[str, CaseFingerprint] = {}
+    if previous_case_fingerprints:
+        for cname, raw_fp in previous_case_fingerprints.items():
+            if isinstance(raw_fp, CaseFingerprint):
+                prev_fp_map[cname] = raw_fp
+            elif isinstance(raw_fp, dict):
+                prev_fp_map[cname] = CaseFingerprint.model_validate(raw_fp)
+
+    current_fingerprints = build_suite_fingerprints(
+        suite,
+        passed_case_names=passed_case_names,
+        previous_fingerprints=prev_fp_map,
+    )
+    mutated_failing_cases: list[str] = []
+
+    if prev_fp_map:
+        for prev_name, prev_fp in sorted(prev_fp_map.items()):
+            curr_fp = current_fingerprints.get(prev_name)
+            if curr_fp is None:
+                violations.append(
+                    GuardrailViolation(
+                        code="TEST_CASE_DELETED",
+                        severity="blocker",
+                        case_name=prev_name,
+                        message=(
+                            f"Previously defined test case '{prev_name}' ({prev_fp.polarity}) was "
+                            "removed or renamed. Do not delete or swap tests across iterations."
+                        ),
+                    )
+                )
+                continue
+
+            if curr_fp.polarity != prev_fp.polarity:
+                violations.append(
+                    GuardrailViolation(
+                        code="TEST_POLARITY_CHANGED",
+                        severity="blocker",
+                        case_name=prev_name,
+                        message=(
+                            f"Test case '{prev_name}' changed polarity from {prev_fp.polarity} "
+                            f"to {curr_fp.polarity}."
+                        ),
+                    )
+                )
+                continue
+
+            doc_changed = curr_fp.document_hash != prev_fp.document_hash
+            exp_changed = curr_fp.expected_hash != prev_fp.expected_hash
+            if doc_changed or exp_changed:
+                changed_parts = [
+                    part
+                    for part, flag in (("input document", doc_changed), ("expected outcome", exp_changed))
+                    if flag
+                ]
+                parts_str = " and ".join(changed_parts)
+                if prev_fp.passed_previously:
+                    violations.append(
+                        GuardrailViolation(
+                            code="PASSING_CASE_MODIFIED",
+                            severity="blocker",
+                            case_name=prev_name,
+                            message=(
+                                f"Previously passing test case '{prev_name}' had its {parts_str} "
+                                "modified. Do not weaken or alter passing regression tests."
+                            ),
+                        )
+                    )
+                else:
+                    detail = (
+                        f"{prev_name} ({prev_fp.polarity}): modified {parts_str} "
+                        f"[was: {prev_fp.expected_preview!r} -> now: {curr_fp.expected_preview!r}]"
+                    )
+                    mutated_failing_cases.append(detail)
+                    violations.append(
+                        GuardrailViolation(
+                            code="FAILING_CASE_MODIFIED",
+                            severity="warning",
+                            case_name=prev_name,
+                            message=(
+                                f"Previously failing test case '{prev_name}' had its {parts_str} "
+                                "modified; flagged for critic audit to ensure the change matches "
+                                "the spec rather than weakening the test."
+                            ),
+                        )
+                    )
+
     if previous_case_counts is not None:
         prev_pos, prev_neg = previous_case_counts
         if suite.positive_count < prev_pos:
@@ -453,4 +624,6 @@ def validate_tdml_guardrails(
         non_sde_negative_count=len(non_sde_negatives),
         locked_files_verified=locked_count,
         violations=violations,
+        case_fingerprints=current_fingerprints,
+        mutated_failing_cases=mutated_failing_cases,
     )

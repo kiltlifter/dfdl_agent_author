@@ -6,7 +6,7 @@
 
 ```mermaid
 flowchart TD
-    Start(["CLI / Eval Harness"]) --> Config["config.py (.env + LangSmith)"]
+    Start(["CLI"]) --> Config["config.py (.env + LangSmith)"]
     Config --> Build["build_node (DeepAgents Harness)"]
 
     subgraph BuildTools["Scoped Build Tools"]
@@ -42,12 +42,12 @@ flowchart TD
 - **LangSmith Tracing**: Supports both modern `LANGSMITH_*` and legacy `LANGCHAIN_*` variables. `build_run_config()` produces a LangGraph `RunnableConfig` containing `configurable.thread_id`, `run_name`, deduplicated `tags`, and structured `metadata` (`run_id`, `build_dir`, `builder_model`, `critic_model`, `skills`, `docs_dirs`, `test_data_dirs`, `test_data_roundtrip`).
 - **Model Factory & Independent Builder/Critic Routing**: `create_chat_model()` routes to `ChatOpenAI` when `--base-url` / `DFDL_BASE_URL` (or `--critic-base-url` / `DFDL_CRITIC_BASE_URL`) is configured for OpenAI-compatible local servers (`llama.cpp`, `vLLM`, `Ollama`), while models using an explicit LangChain provider prefix (`google_genai:...`, `openai:...`, `anthropic:...`, etc.) automatically bypass `DFDL_BASE_URL` and route through `init_chat_model()`. This preserves Ollama-style `model:tag` names (e.g. `qwen2.5-coder:32b`) while enabling mixed setups such as a local builder paired with a cloud Gemini critic. Missing provider integration packages fail early with an explicit `uv add <package>` hint.
 
-### 2. LangGraph State Machine (`src/agent/state.py`, `src/agent/graph.py`, `src/agent/nodes.py`)
+### 2. LangGraph State Machine (`src/agent/state.py`, `src/agent/graph.py`, `src/agent/nodes.py`, `src/agent/checkpointer.py`)
 
-The workflow is compiled as a `StateGraph(DFDLGraphState)` backed by a LangGraph `MemorySaver` checkpointer (supporting `interrupt()` / `Command(resume=...)` pause-and-resume). All diagnostic and guardrail reports stored in `DFDLGraphState` are JSON-serializable dictionaries produced by Pydantic v2 `.model_dump(mode="json")`.
+The workflow is compiled as a `StateGraph(DFDLGraphState)` backed by `SqliteCheckpointSaver` (`<build_dir>/.checkpoints.sqlite` in CLI runs, using Python stdlib `sqlite3`, with `MemorySaver` default for lightweight unit tests). Paused HITL runs and mid-run checkpoints therefore survive process or container restarts and can be resumed via `--resume <build_dir>`. All diagnostic and guardrail reports stored in `DFDLGraphState` are JSON-serializable dictionaries produced by Pydantic v2 `.model_dump(mode="json")`.
 
 #### `build_node` (Deep Agents Harness)
-Constructed via `make_build_node()` and powered by `deepagents.create_deep_agent` with `FilesystemMiddleware(tools=["ls", "read_file"])` (restricting both the main agent and its `task` subagent to read-only virtual `/skills/` and offloaded tool outputs while removing redundant virtual `write_file`, `edit_file`, `glob`, `grep`, and `execute` tools). Any provider `ModelRefusalError` is caught and recorded into `error_history` rather than crashing the pipeline. On iteration 1, it snapshots any `--locked-tdml` files via SHA-256 (`snapshot_locked_files`), scans `build_dir` for pre-existing text files (injecting a resume manifest so the agent extends partial workspaces with `patch_build_file` instead of overwriting from scratch), and seeds `previous_case_counts` from any pre-existing `agent_tests.tdml` to enforce cross-run anti-deletion. The agent receives four sandboxed tool groups plus optional virtual skills:
+Constructed via `make_build_node()` and powered by `deepagents.create_deep_agent` with `FilesystemMiddleware(tools=["ls", "read_file"])` (restricting both the main agent and its `task` subagent to read-only virtual `/skills/` and offloaded tool outputs while removing redundant virtual `write_file`, `edit_file`, `glob`, `grep`, and `execute` tools) and `ModelCallLimitMiddleware(run_limit=max_build_model_calls, exit_behavior="end")` (default `30` model calls per Build turn, preventing runaway inner tool loops). Any provider `ModelRefusalError` is caught and recorded into `error_history` rather than crashing the pipeline. On iteration 1, it snapshots any `--locked-tdml` files via SHA-256 (`snapshot_locked_files`), scans `build_dir` for pre-existing text files (injecting a resume manifest so the agent extends partial workspaces with `patch_build_file` instead of overwriting from scratch), and seeds `previous_case_counts` and `previous_case_fingerprints` from any pre-existing `agent_tests.tdml` to enforce cross-run anti-deletion and anti-gaming. The agent receives four sandboxed tool groups plus optional virtual skills:
 
 1. **Scoped `build_dir` File Tools** (`create_build_dir_tools`): `read_build_file` (with optional line-range slicing), `write_build_file`, `patch_build_file` (targeted exact search-and-replace), `list_build_files`. Every path passes through `_resolve_within()`, raising `ValueError` on any `..` traversal or symlink escape outside `build/<run_id>/`.
 2. **Interactive Daffodil Tools** (`create_daffodil_tools`): `compile_dfdl_schema`, `run_tdml_tests`, and `compile_and_test_dfdl`. Bound to the user-provided `daffodil_bin` and scoped strictly to `build_dir`, allowing the agent to compile, inspect categorized diagnostics, and repair errors iteratively within a single Build turn.
@@ -65,22 +65,22 @@ A pure-Python node (zero LLM calls) wrapping `DaffodilRunner`:
 
 #### `review_node` (Guardrails + Artifact Collector + Structured Critic)
 1. **Deterministic Short-Circuit**: Runs `validate_tdml_guardrails()` first. If any blocker fails, the node rejects immediately without spending an LLM call and returns actionable repair instructions.
-2. **Multi-File Artifact Collection & Optional Budget HITL**: `_collect_review_artifacts()` gathers all `.dfdl.xsd` files in `build_dir` (primary schema first, excluding `_smoke/`) plus the agent's `.tdml` suite under `review_max_schema_chars` (default `30,000`) and `review_max_tdml_chars` (default `15,000`). If truncated and interactive budget HITL is enabled, `review_node` pauses via `interrupt(kind="budget_exceeded")` *before* invoking the critic LLM.
-3. **Compact Diagnostics & SDE RAG Enrichment**: `_format_review_reports()` condenses compile, TDML, locked-suite, and raw sample smoke results (including `SampleSmokeResult.error`, diagnostics, and `hex_preview`, omitting noisy raw stdout/stderr blobs). If compile SDEs occurred, `kb.search_sde_antipatterns()` appends relevant anti-patterns; if `--docs-dir` is active, the shared `DocCatalog` manifest summary is included.
+2. **Multi-File Artifact Collection & Optional Budget HITL**: `_collect_review_artifacts()` gathers all `.dfdl.xsd` files in `build_dir` (primary schema first, excluding `_smoke/`) plus the agent's `.tdml` suite under `review_max_schema_chars` (default `120,000`) and `review_max_tdml_chars` (default `180,000`). If truncated and interactive budget HITL is enabled, `review_node` pauses via `interrupt(kind="budget_exceeded")` *before* invoking the critic LLM.
+3. **Compact Diagnostics, Test-Mutation Audit & SDE RAG Enrichment**: `_format_review_reports()` condenses compile, TDML, locked-suite, and raw sample smoke results (including `SampleSmokeResult.error`, diagnostics, and `hex_preview`, omitting noisy raw stdout/stderr blobs). If a previously failing TDML case had its input or expected output modified, `mutated_failing_cases` is injected into the critic prompt for explicit reward-hacking review. If compile SDEs occurred, `kb.search_sde_antipatterns()` appends relevant anti-patterns; if `--docs-dir` is active, the shared `DocCatalog` manifest summary is included.
 4. **Structured Critic, Hard Invariant & Conflict Routing**: Invokes `critic_model.with_structured_output(ReviewDecision)` against a 4-point DFDL rubric (`approved`, `root_cause`, `spec_gaps`, `repair_instructions`, plus `suspected_sample_mismatch`, `sample_mismatch_reason`, and `mismatched_sample_paths`). A hard Python invariant overrides `approved=True` to `False` if `last_run_report["overall_success"]`, any locked TDML suite, or any active raw sample smoke test did not pass. If the critic flags an undismissed spec-vs-sample conflict, `review_node` sets `status="sample_conflict"` so the graph routes to `sample_conflict_hitl_node`.
 
 #### Human-in-the-Loop (HITL) Checkpoints & Selection Implications
 
-The graph provides **three** `interrupt()` checkpoints backed by LangGraph's `MemorySaver` checkpointer. Interrupt placement is deliberate to remain safe under LangGraph's node-replay resume semantics:
+The graph provides **three** `interrupt()` checkpoints backed by `SqliteCheckpointSaver` (`<build_dir>/.checkpoints.sqlite` in CLI runs) so paused threads survive restarts via `--resume <build_dir>`. Interrupt placement is deliberate to remain safe under LangGraph's node-replay resume semantics:
 
 - `budget_exceeded` executes inside `review_node` **before** `structured_critic.invoke()`, so resuming only replays cheap deterministic file reads and never duplicates an LLM call.
 - `spec_sample_conflict` executes in its own dedicated **`sample_conflict_hitl_node`** *after* `review_node` finishes, ensuring resuming never re-invokes the critic LLM.
 - `hitl_node` executes as a dedicated node when `iteration >= max_iterations`.
 
-Headless evaluation harnesses (`run_eval_suite` and `run_langsmith_eval`) set `allow_budget_hitl=False` and `allow_sample_conflict_hitl=False` so automated benchmarks never pause.
+Non-interactive CLI runs (`--non-interactive`) auto-continue truncated on budget prompts, warn and retry on spec-vs-sample conflicts, and abort on max-iterations exhaustion so automated pipelines never block for terminal input.
 
 ##### 1. Review Artifact Budget Checkpoint (`kind="budget_exceeded"` in `review_node`)
-- **When it triggers**: After TDML guardrails pass, if total `.dfdl.xsd` chars exceed `review_max_schema_chars` (`30,000`) or `.tdml` chars exceed `review_max_tdml_chars` (`15,000`), `allow_budget_hitl=True`, and the current artifact sizes exceed any previously acknowledged `review_truncation_approved_sizes`.
+- **When it triggers**: After TDML guardrails pass, if total `.dfdl.xsd` chars exceed `review_max_schema_chars` (`120,000`) or `.tdml` chars exceed `review_max_tdml_chars` (`180,000`), `allow_budget_hitl=True`, and the current artifact sizes exceed any previously acknowledged `review_truncation_approved_sizes`.
 - **Prompted selections & implications**:
 
 | Selection | Resume Action | State & Routing Effect | Practical Implications |
@@ -109,7 +109,7 @@ Headless evaluation harnesses (`run_eval_suite` and `run_langsmith_eval`) set `a
 | Selection | Resume Action | State & Routing Effect | Practical Implications |
 | :--- | :--- | :--- | :--- |
 | `[r]etry` | `{"action": "retry", "guidance": "...", "extra_iterations": 2}` | Extends `max_iterations` by 2, injects `human_guidance` into the next prompt, sets `status="running"`, and routes back to **`build_node`**. | Continues iterating in the same `build_dir` with preserved `previous_case_counts`, `locked_snapshots`, expanded budgets, and ignored/dismissed sample state. |
-| `[a]pprove` | `{"action": "approve"}` | Sets `status="approved"` and terminates at `END` (CLI exits `0`). | **Operator override**: accepts the current artifacts in `build_dir` *as-is*, bypassing unresolved critic rejections, `spec_gaps`, or failing smoke/TDML checks. Use only when you have manually inspected the generated schema. |
+| `[a]pprove` | `{"action": "approve", "override_reason": "..."}` | Sets `status="approved_with_override"`, `human_override=True`, and `override_reason`, then terminates at `END` (CLI exits **`2`**). | **Auditable operator override**: accepts the current artifacts in `build_dir` *as-is* without masquerading as a clean automated pass (`automated_checks_passed=false`, distinct status `approved_with_override` and exit code `2`). |
 | `[q]uit` | `{"action": "abort"}` | Sets `status="aborted"` and terminates at `END` (CLI exits `1`). | Stops the run while preserving all artifacts in `build/<run_id>/` for manual inspection or later resumption via `--build-dir`. |
 | `--non-interactive` | Auto-`abort` | Automatically resumes with `abort` (CLI exits `1`). | Guarantees failing CI/headless runs fail loudly rather than blocking for terminal input. |
 
@@ -133,13 +133,12 @@ Prevents reward hacking by validating every agent-authored `.tdml` suite against
 - Strict warning enforcement (`defaultIgnoreUnexpectedWarnings="false"` on `<tdml:testSuite>` or `ignoreUnexpectedWarnings="false"` on every case).
 - Non-empty, non-trivial expected error substrings in `<tdml:errors>` / `<tdml:validationErrors>`.
 - Round-trip verification (`roundTrip="onePass"` / `"twoPass"`) on positive parser cases.
-- Anti-deletion check comparing current `(positive_count, negative_count)` against `previous_case_counts`.
+- Anti-deletion & anti-gaming check comparing current `(positive_count, negative_count)` against `previous_case_counts` AND comparing per-case SHA-256 fingerprints (`CaseFingerprint` of input document + expected infoset/errors) against `previous_case_fingerprints`: blocks deleted/renamed cases (`TEST_CASE_DELETED`), polarity flips (`TEST_POLARITY_CHANGED`), and edits to previously passing cases (`PASSING_CASE_MODIFIED`), while flagging edits to previously failing cases (`FAILING_CASE_MODIFIED`) directly to the Review Critic.
 - SHA-256 integrity verification (`verify_locked_files`) ensuring read-only `--locked-tdml` files were not modified or deleted.
 
 ### 5. Corpus Mining & Dual-Collection RAG (`src/daffodil/tdml_parser.py`, `src/daffodil/rag.py`)
 
-- **Extraction**: `tdml_parser.py` uses namespace-agnostic `lxml.etree` parsing over `data/raw/daffodil` to extract inline `<tdml:defineSchema>` blocks, external model references, and tagged positive, negative, and SDE test cases.
-- **Zero-Overlap Splitting**: Suites are assigned deterministically to `rag_corpus.jsonl` (80%) or `eval_heldout.jsonl` (20%) via SHA-256 hashing of the suite's relative file path, preventing schema leakage between retrieval and evaluation.
+- **Extraction**: `tdml_parser.py` uses namespace-agnostic `lxml.etree` parsing over `data/raw/daffodil` to extract inline `<tdml:defineSchema>` blocks, external model references, and tagged positive, negative, and SDE test cases into `data/processed/rag_corpus.jsonl`.
 - **Separated Retrieval**: `DFDLKnowledgeBase` maintains two isolated collections—`idiom_example` and `sde_antipattern`—so broken SDE schemas never pollute idiom lookups. Retrieval uses zero-dependency BM25 by default and merges with FAISS via Reciprocal Rank Fusion (RRF) when embeddings are provided.
 
 ### 6. Read-Only Reference Document Catalog (`src/agent/doc_tools.py`)
@@ -155,13 +154,6 @@ Prevents reward hacking by validating every agent-authored `.tdml` suite against
 | `max_pdf_pages_per_call` | 5 | Keeps dense bit-layout tables legible per read |
 
 PDFs are extracted with `pdfplumber` (preserving field tables as Markdown pipe tables) with per-page `pypdf` fallback; `.docx` uses `python-docx`; `.html`/`.htm` uses `BeautifulSoup` (stripping scripts/styles/nav and converting `<table>` elements to Markdown); plain text formats (`.md`, `.txt`, `.csv`, `.json`, `.xml`, `.xsd`) are ingested directly. Chunks are indexed with an in-memory BM25 scorer.
-
-### 7. Offline & LangSmith Evaluation Harness (`src/evals/dataset_builder.py`, `src/evals/run_evals.py`)
-
-- **Leak-Free Task Construction**: `build_eval_task()` builds `EvalTask` prompts from `eval_heldout.jsonl` while stripping ground-truth schemas and excluding SDE-only negative cases.
-- **Oracle Materialization**: `materialize_oracle_tdml()` parses the original held-out `.tdml` file, removes all `<tdml:defineSchema>` blocks and non-oracle cases, and rewrites every remaining test case's `model="..."` attribute to the agent's generated `.dfdl.xsd`.
-- **Isolated Scoring**: Each task runs in a freshly reset `build/<eval_run_id>/<task_id>/` directory. Passing build directories are cleaned up by default (`keep_passed_builds=False`), while failing directories are preserved for inspection.
-- **Metrics**: `EvalTaskScore` and `daffodil_oracle_evaluator` compute deterministic `positive_parse_rate`, `negative_rejection_rate`, `roundtrip_rate`, `zero_warning_compile`, and `fully_passed` scores, both locally (`eval_report.json`) and as LangSmith experiments (`sync_tasks_to_langsmith_dataset` + `run_langsmith_eval`).
 
 ## Security & Isolation Boundaries
 

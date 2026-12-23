@@ -13,6 +13,7 @@ from langgraph.graph import END, START, StateGraph
 
 from agent.doc_tools import DocCatalog, DocLimits
 from agent.nodes import (
+    DEFAULT_MAX_BUILD_MODEL_CALLS,
     DEFAULT_REVIEW_MAX_SCHEMA_CHARS,
     DEFAULT_REVIEW_MAX_TDML_CHARS,
     hitl_node,
@@ -31,7 +32,7 @@ def route_after_review(
 ) -> Literal["build", "hitl", "sample_conflict_hitl", "__end__"]:
     """Route to END on approval/abort, early HITL on spec-vs-sample conflict, else build/hitl."""
     status = state.get("status")
-    if status in ("approved", "aborted"):
+    if status in ("approved", "approved_with_override", "aborted"):
         return "__end__"
     if status == "sample_conflict":
         return "sample_conflict_hitl"
@@ -39,6 +40,8 @@ def route_after_review(
     max_iterations = state.get("max_iterations", 5)
     if iteration < max_iterations:
         return "build"
+    if not state.get("allow_hitl", True):
+        return "__end__"
     return "hitl"
 
 
@@ -74,6 +77,8 @@ def build_dfdl_graph(
     classpath: list[Path | str] | None = None,
     timeout_sec: int = 60,
     escalate_warnings: bool = True,
+    max_build_model_calls: int = DEFAULT_MAX_BUILD_MODEL_CALLS,
+    skip_critic_on_compile_fail: bool = False,
     extra_builder_tools: list[BaseTool] | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
 ) -> Any:
@@ -96,6 +101,7 @@ def build_dfdl_graph(
             classpath=classpath,
             timeout_sec=timeout_sec,
             escalate_warnings=escalate_warnings,
+            max_build_model_calls=max_build_model_calls,
             extra_tools=extra_builder_tools,
         ),
     )
@@ -115,6 +121,7 @@ def build_dfdl_graph(
             kb,
             policy=policy,
             doc_catalog=doc_catalog,
+            skip_critic_on_compile_fail=skip_critic_on_compile_fail,
         ),
     )
     graph.add_node("hitl", hitl_node)
@@ -160,6 +167,7 @@ def make_initial_state(
     tdml_filename: str = "agent_tests.tdml",
     locked_tdml_paths: list[Path | str] | None = None,
     max_iterations: int = 5,
+    allow_hitl: bool = True,
     allow_budget_hitl: bool = True,
     allow_sample_conflict_hitl: bool = True,
     review_max_schema_chars: int = DEFAULT_REVIEW_MAX_SCHEMA_CHARS,
@@ -186,11 +194,16 @@ def make_initial_state(
         sample_smoke_reports=[],
         last_guardrail_report=None,
         previous_case_counts=None,
+        previous_case_fingerprints=None,
         last_failed_cases=[],
         error_history=[],
         review_decision=None,
         review_feedback="",
         human_guidance=None,
+        automated_checks_passed=False,
+        human_override=False,
+        override_reason=None,
+        allow_hitl=allow_hitl,
         allow_budget_hitl=allow_budget_hitl,
         allow_sample_conflict_hitl=allow_sample_conflict_hitl,
         ignored_sample_paths=[],

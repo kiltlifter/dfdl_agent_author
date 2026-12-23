@@ -266,3 +266,61 @@ class TestRoundTripNamesAndAntiDeletion:
         corrupt_report = validate_tdml_guardrails(corrupt)
         assert corrupt_report.passed is False
         assert corrupt_report.violations[0].code == "TDML_XML_INVALID"
+
+    def test_case_fingerprints_detect_swapped_tampered_passing_and_mutated_failing_cases(
+        self, tmp_path: Path
+    ) -> None:
+        tdml = tmp_path / "suite.tdml"
+        tdml.write_text(VALID_SUITE_DEFAULT_WARNINGS, encoding="utf-8")
+
+        # Round 1: pos_valid passed, neg_bad_input failed
+        r1 = validate_tdml_guardrails(tdml, passed_case_names={"pos_valid"})
+        assert r1.passed is True
+        assert r1.case_fingerprints["pos_valid"].passed_previously is True
+        assert r1.case_fingerprints["neg_bad_input"].passed_previously is False
+
+        # 1. Swapping pos_valid for a brand new case name (keeping count identical) -> TEST_CASE_DELETED blocker
+        swapped = VALID_SUITE_DEFAULT_WARNINGS.replace('name="pos_valid"', 'name="pos_toy"')
+        tdml.write_text(swapped, encoding="utf-8")
+        r_swap = validate_tdml_guardrails(
+            tdml,
+            previous_case_counts=(1, 1),
+            previous_case_fingerprints=r1.case_fingerprints,
+        )
+        assert r_swap.passed is False
+        assert any(
+            v.code == "TEST_CASE_DELETED" and v.case_name == "pos_valid"
+            for v in r_swap.violations
+        )
+
+        # 2. Tampering with previously passing pos_valid expected infoset -> PASSING_CASE_MODIFIED blocker
+        tampered = VALID_SUITE_DEFAULT_WARNINGS.replace("<Msg>HELLO</Msg>", "<Msg>HACKED</Msg>")
+        tdml.write_text(tampered, encoding="utf-8")
+        r_tamper = validate_tdml_guardrails(
+            tdml,
+            previous_case_counts=(1, 1),
+            previous_case_fingerprints=r1.case_fingerprints,
+        )
+        assert r_tamper.passed is False
+        assert any(
+            v.code == "PASSING_CASE_MODIFIED" and v.case_name == "pos_valid"
+            for v in r_tamper.violations
+        )
+
+        # 3. Editing previously FAILING neg_bad_input expected error -> warning + mutated_failing_cases diff
+        edited_fail = VALID_SUITE_DEFAULT_WARNINGS.replace("Parse Error", "Validation Error")
+        tdml.write_text(edited_fail, encoding="utf-8")
+        r_edit = validate_tdml_guardrails(
+            tdml,
+            previous_case_counts=(1, 1),
+            previous_case_fingerprints=r1.case_fingerprints,
+        )
+        assert r_edit.passed is True
+        assert any(
+            v.code == "FAILING_CASE_MODIFIED"
+            and v.severity == "warning"
+            and v.case_name == "neg_bad_input"
+            for v in r_edit.violations
+        )
+        assert len(r_edit.mutated_failing_cases) == 1
+        assert "neg_bad_input" in r_edit.mutated_failing_cases[0]

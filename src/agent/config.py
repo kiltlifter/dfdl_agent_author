@@ -26,6 +26,17 @@ def _env_path_list(name: str) -> list[str]:
     return [p for p in parts if p]
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
 class AppSettings(BaseModel):
     """Resolved runtime settings loaded from ``.env`` and process environment."""
 
@@ -43,6 +54,7 @@ class AppSettings(BaseModel):
     docs_dirs: list[str] = Field(default_factory=list)
     test_data_dirs: list[str] = Field(default_factory=list)
     test_data_roundtrip: bool = False
+    max_build_model_calls: int = 30
 
 
 def configure_environment(
@@ -112,6 +124,7 @@ def configure_environment(
         docs_dirs=_env_path_list("DFDL_DOCS_DIRS"),
         test_data_dirs=_env_path_list("DFDL_TEST_DATA_DIRS"),
         test_data_roundtrip=_env_bool("DFDL_TEST_DATA_ROUNDTRIP"),
+        max_build_model_calls=_env_int("DFDL_MAX_BUILD_CALLS", 30),
     )
 
 

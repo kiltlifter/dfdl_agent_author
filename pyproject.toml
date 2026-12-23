@@ -1,7 +1,7 @@
 [project]
 name = "dfdl_agent_author"
 version = "0.1.0"
-description = "LangChain, LangGraph, and Deep Agents pipeline for authoring, testing, reviewing, and evaluating Apache Daffodil DFDL schemas."
+description = "LangChain, LangGraph, and Deep Agents pipeline for authoring, testing, and reviewing Apache Daffodil DFDL schemas."
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [

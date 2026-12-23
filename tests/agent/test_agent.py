@@ -614,8 +614,16 @@ def test_hitl_node_handles_approve_retry_and_abort(monkeypatch: pytest.MonkeyPat
     state = graph_mod.make_initial_state(spec_text="spec", build_dir="build/r", max_iterations=3)
     state["iteration"] = 3
 
-    monkeypatch.setattr(nodes_mod, "interrupt", lambda payload: {"action": "approve"})
-    assert nodes_mod.hitl_node(state) == {"status": "approved"}
+    monkeypatch.setattr(
+        nodes_mod,
+        "interrupt",
+        lambda payload: {"action": "approve", "override_reason": "bad sample capture"},
+    )
+    assert nodes_mod.hitl_node(state) == {
+        "status": "approved_with_override",
+        "human_override": True,
+        "override_reason": "bad sample capture",
+    }
 
     monkeypatch.setattr(
         nodes_mod,
@@ -636,6 +644,12 @@ def test_graph_routing_functions() -> None:
     assert graph_mod.route_after_review({"status": "aborted", "iteration": 1, "max_iterations": 5}) == "__end__"
     assert graph_mod.route_after_review({"status": "running", "iteration": 2, "max_iterations": 5}) == "build"
     assert graph_mod.route_after_review({"status": "running", "iteration": 5, "max_iterations": 5}) == "hitl"
+    assert (
+        graph_mod.route_after_review(
+            {"status": "running", "iteration": 5, "max_iterations": 5, "allow_hitl": False}
+        )
+        == "__end__"
+    )
     assert graph_mod.route_after_hitl({"status": "running"}) == "build"
     assert graph_mod.route_after_hitl({"status": "aborted"}) == "__end__"
 
@@ -1387,3 +1401,162 @@ def test_build_node_restricts_builtin_fs_tools_keeps_task_and_handles_model_refu
     assert out["iteration"] == 1
     assert any("ModelRefusalError" in item for item in out["error_history"])
     assert "ModelRefusalError" in capsys.readouterr().err
+
+
+def test_build_node_wires_model_call_limit_middleware(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from langchain.agents.middleware import ModelCallLimitMiddleware
+
+    captured_mw: list[Any] = []
+
+    class _FakeAgent:
+        def invoke(self, payload: dict[str, Any]) -> dict[str, Any]:
+            return {}
+
+    def _spy_create(**kwargs: Any) -> _FakeAgent:
+        captured_mw.extend(kwargs.get("middleware") or [])
+        return _FakeAgent()
+
+    monkeypatch.setattr(nodes_mod, "create_deep_agent", _spy_create)
+    build_node = nodes_mod.make_build_node(
+        MagicMock(),
+        DFDLKnowledgeBase([], []),
+        max_build_model_calls=17,
+    )
+    state = graph_mod.make_initial_state(spec_text="spec", build_dir=tmp_path / "b_cap")
+    build_node(state)
+
+    limiters = [m for m in captured_mw if isinstance(m, ModelCallLimitMiddleware)]
+    assert len(limiters) == 1
+    assert limiters[0].run_limit == 17
+    assert limiters[0].exit_behavior == "end"
+
+
+def test_sqlite_checkpointer_survives_process_restart_and_cli_resume_override_exit_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from langgraph.graph import END, START, StateGraph
+    from langgraph.types import Command, interrupt as lg_interrupt
+    from typing import TypedDict
+
+    from agent.checkpointer import SqliteCheckpointSaver
+
+    class _MiniState(TypedDict, total=False):
+        step: int
+        status: str
+        human_override: bool
+        override_reason: str | None
+
+    def _pause_node(s: _MiniState) -> dict[str, Any]:
+        dec = lg_interrupt({"message": "paused at hitl"})
+        if isinstance(dec, dict) and dec.get("action") == "approve":
+            return {
+                "status": "approved_with_override",
+                "human_override": True,
+                "override_reason": dec.get("override_reason"),
+            }
+        return {"status": "aborted"}
+
+    def _build_mini_graph(cp: SqliteCheckpointSaver) -> Any:
+        g = StateGraph(_MiniState)
+        g.add_node("pause", _pause_node)
+        g.add_edge(START, "pause")
+        g.add_edge("pause", END)
+        return g.compile(checkpointer=cp)
+
+    db_path = tmp_path / "run_persist" / ".checkpoints.sqlite"
+    cfg = {"configurable": {"thread_id": "run_persist_1"}}
+
+    # Process 1: starts run, hits interrupt, closes DB (simulates restart/exit)
+    with SqliteCheckpointSaver(db_path) as cp1:
+        g1 = _build_mini_graph(cp1)
+        out1 = g1.invoke({"step": 1, "status": "running"}, config=cfg)
+        assert "__interrupt__" in out1
+        assert cp1.get_latest_thread_id() == "run_persist_1"
+
+    # Process 2: brand new SqliteCheckpointSaver instance resumes exact paused thread
+    with SqliteCheckpointSaver(db_path) as cp2:
+        assert cp2.get_latest_thread_id() == "run_persist_1"
+        g2 = _build_mini_graph(cp2)
+        snap = g2.get_state(cfg)
+        assert snap.values["step"] == 1
+        assert snap.tasks and snap.tasks[0].interrupts
+        out2 = g2.invoke(
+            Command(resume={"action": "approve", "override_reason": "manual check ok"}),
+            config=cfg,
+        )
+        assert out2["status"] == "approved_with_override"
+        assert out2["human_override"] is True
+        assert out2["override_reason"] == "manual check ok"
+
+    # Verify CLI --resume reloads checkpoint without --spec and exits 2 on approved_with_override
+    _clear_env_keys(monkeypatch)
+    bdir = tmp_path / "cli_resume_dir"
+    with SqliteCheckpointSaver(bdir / ".checkpoints.sqlite") as cp_seed:
+        g_seed = _build_mini_graph(cp_seed)
+        g_seed.invoke({"step": 1, "status": "running"}, config={"configurable": {"thread_id": "t_cli"}})
+
+    monkeypatch.setattr(cli_mod, "create_chat_model", lambda *a, **kw: MagicMock())
+    monkeypatch.setattr(cli_mod, "load_knowledge_base", lambda *a, **kw: DFDLKnowledgeBase([], []))
+    monkeypatch.setattr(
+        cli_mod,
+        "build_dfdl_graph",
+        lambda **kw: _build_mini_graph(kw["checkpointer"]),
+    )
+    answers = iter(["a", "bad sample"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+
+    rc = cli_mod.main(
+        [
+            "--resume",
+            str(bdir),
+            "--builder-model",
+            "local-coder",
+            "--no-tracing",
+        ]
+    )
+    assert rc == 2
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["status"] == "approved_with_override"
+    assert summary["human_override"] is True
+    assert summary["override_reason"] == "bad sample"
+    assert summary["automated_checks_passed"] is False
+    assert summary["thread_id"] == "t_cli"
+
+
+def test_review_node_skip_critic_on_compile_fail(tmp_path: Path) -> None:
+    # Verify skip_critic_on_compile_fail avoids spending a critic LLM call on explicit SDEs
+    bdir = tmp_path / "build" / "r_fast_sde"
+    bdir.mkdir(parents=True)
+    schema_path = bdir / "schema.dfdl.xsd"
+    schema_path.write_text("<xs:schema/>", encoding="utf-8")
+    tdml_path = bdir / "agent_tests.tdml"
+    tdml_path.write_text(VALID_TDML, encoding="utf-8")
+
+    structured_mock = MagicMock()
+    critic_mock = MagicMock()
+    critic_mock.with_structured_output.return_value = structured_mock
+
+    review_node = nodes_mod.make_review_node(
+        critic_mock,
+        DFDLKnowledgeBase([], []),
+        policy=GuardrailPolicy(min_positive_cases=1, min_negative_cases=1),
+        skip_critic_on_compile_fail=True,
+    )
+    state = graph_mod.make_initial_state(spec_text="spec", build_dir=bdir)
+    state["schema_path"] = str(schema_path)
+    state["tdml_path"] = str(tdml_path)
+    state["iteration"] = 1
+    state["last_run_report"] = {
+        "overall_success": False,
+        "compile_result": {
+            "success": False,
+            "sde_errors": [{"message": "Property byteOrder is not defined"}],
+        },
+    }
+
+    out = review_node(state)
+    structured_mock.invoke.assert_not_called()
+    assert out["status"] == "running"
+    assert "Property byteOrder is not defined" in out["review_feedback"]

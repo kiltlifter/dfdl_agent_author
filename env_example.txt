@@ -54,3 +54,6 @@ DAFFODIL_BIN=daffodil
 # --- Raw Sample Test Data Smoke-Testing (merges with --test-data-dir / --roundtrip-test-data) ---
 # DFDL_TEST_DATA_DIRS=./samples/valid_captures
 # DFDL_TEST_DATA_ROUNDTRIP=true
+
+# --- Inner Build Agent Safety Cap (ModelCallLimitMiddleware run_limit per Build turn) ---
+# DFDL_MAX_BUILD_CALLS=30

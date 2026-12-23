@@ -35,6 +35,7 @@ from typing import Any
 from langchain_core.language_models import BaseChatModel
 from langgraph.types import Command
 
+from agent.checkpointer import SqliteCheckpointSaver
 from agent.config import build_run_config, configure_environment
 from agent.graph import build_dfdl_graph, make_initial_state
 from daffodil.rag import DFDLKnowledgeBase
@@ -224,12 +225,38 @@ def _prompt_hitl_decision(interrupt_payload: Any) -> dict[str, Any]:
     else:
         print(str(interrupt_payload), file=sys.stderr)
 
-    choice = input("Action ([r]etry with guidance / [a]pprove / [q]uit): ").strip().lower()
+    choice = input("Action ([r]etry with guidance / [a]pprove with override / [q]uit): ").strip().lower()
     if choice in ("a", "approve"):
-        return {"action": "approve"}
+        reason = input(
+            "Optional override reason (e.g., 'sample capture invalid', Enter to skip): "
+        ).strip()
+        return {"action": "approve", "override_reason": reason}
     if choice in ("r", "retry"):
         guidance = input("Guidance for next Build iteration: ").strip()
         return {"action": "retry", "guidance": guidance, "extra_iterations": 2}
+    return {"action": "abort"}
+
+
+def _resolve_non_interactive_decision(payload: Any) -> dict[str, Any]:
+    """Return the deterministic non-interactive HITL decision for ``payload``."""
+    if isinstance(payload, dict) and payload.get("kind") == "budget_exceeded":
+        print(
+            "[warn] Review artifact budget exceeded "
+            f"(schema={payload.get('actual_schema_chars')}/{payload.get('review_max_schema_chars')}, "
+            f"tdml={payload.get('actual_tdml_chars')}/{payload.get('review_max_tdml_chars')}); "
+            "continuing with truncated excerpts in --non-interactive mode.",
+            file=sys.stderr,
+        )
+        return {"action": "continue"}
+    if isinstance(payload, dict) and payload.get("kind") == "spec_sample_conflict":
+        print(
+            "[warn] Suspected spec-vs-sample conflict "
+            f"(samples={payload.get('flagged_paths')}, "
+            f"reason={payload.get('sample_mismatch_reason')}); "
+            "continuing normal iteration in --non-interactive mode.",
+            file=sys.stderr,
+        )
+        return {"action": "retry"}
     return {"action": "abort"}
 
 
@@ -237,9 +264,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run the dfdl_agent_author LangGraph + DeepAgents pipeline."
     )
-    spec_group = parser.add_mutually_exclusive_group(required=True)
+    spec_group = parser.add_mutually_exclusive_group(required=False)
     spec_group.add_argument("--spec", type=str, help="Inline format specification text.")
     spec_group.add_argument("--spec-file", type=Path, help="Path to a format spec file.")
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help=(
+            "Resume a paused or interrupted run from <build_dir>/.checkpoints.sqlite "
+            "using its persisted LangGraph checkpoint state."
+        ),
+    )
+    parser.add_argument(
+        "--thread-id",
+        type=str,
+        default=None,
+        help="Optional explicit LangGraph thread_id (used for checkpointing / --resume).",
+    )
 
     parser.add_argument(
         "--docs-dir",
@@ -306,6 +348,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Ephemeral build directory (default: build/run_<UTC_timestamp>).",
     )
     parser.add_argument("--max-iterations", type=int, default=5)
+    parser.add_argument(
+        "--max-build-calls",
+        type=int,
+        default=None,
+        help=(
+            "Max LLM calls allowed inside a single Build turn via ModelCallLimitMiddleware "
+            "(falls back to DFDL_MAX_BUILD_CALLS or 30)."
+        ),
+    )
     parser.add_argument("--daffodil-bin", type=str, default=None)
     parser.add_argument("--index-dir", type=Path, default=Path("data/index"))
     parser.add_argument("--corpus", type=Path, default=Path("data/processed/rag_corpus.jsonl"))
@@ -389,10 +440,14 @@ def main(argv: list[str] | None = None) -> int:
             "Error: specify --builder-model or set DFDL_BUILDER_MODEL in .env."
         )
 
+    if not args.resume and not (args.spec or args.spec_file):
+        raise SystemExit("Error: specify --spec, --spec-file, or --resume <build_dir>.")
+
     critic_model_name = args.critic_model or settings.critic_model or builder_model_name
     base_url = args.base_url or settings.base_url
     critic_explicit_base_url = args.critic_base_url or settings.critic_base_url
     daffodil_bin = args.daffodil_bin or settings.daffodil_bin
+    max_build_calls = args.max_build_calls or settings.max_build_model_calls
 
     # Merge .env DFDL_SKILLS and CLI --skill flags (deduplicated, preserving order)
     merged_skills: list[str] = list(
@@ -430,11 +485,15 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
 
-    spec_text = (
-        args.spec_file.read_text(encoding="utf-8") if args.spec_file else args.spec
-    )
-    run_id = datetime.now(timezone.utc).strftime("run_%Y%m%d_%H%M%S")
-    build_dir = args.build_dir or (Path("build") / run_id)
+    run_id = args.thread_id or datetime.now(timezone.utc).strftime("run_%Y%m%d_%H%M%S")
+    build_dir = args.resume or args.build_dir or (Path("build") / run_id)
+    checkpoint_db = Path(build_dir) / ".checkpoints.sqlite"
+
+    if args.resume and not checkpoint_db.is_file():
+        raise SystemExit(
+            f"Error: no checkpoint database found at {checkpoint_db}. "
+            "Pass --spec / --spec-file with --build-dir to start a new run in that folder."
+        )
 
     kb = load_knowledge_base(args.index_dir, args.corpus)
 
@@ -462,79 +521,116 @@ def main(argv: list[str] | None = None) -> int:
         temperature=0.0,
     )
 
-    graph = build_dfdl_graph(
-        builder_model=builder_llm,
-        critic_model=critic_llm,
-        kb=kb,
-        skill_paths=merged_skills or None,
-        docs_dirs=merged_docs_dirs or None,
-        daffodil_bin=daffodil_bin,
-    )
+    with SqliteCheckpointSaver(checkpoint_db) as checkpointer:
+        graph = build_dfdl_graph(
+            builder_model=builder_llm,
+            critic_model=critic_llm,
+            kb=kb,
+            skill_paths=merged_skills or None,
+            docs_dirs=merged_docs_dirs or None,
+            daffodil_bin=daffodil_bin,
+            max_build_model_calls=max_build_calls,
+            checkpointer=checkpointer,
+        )
 
-    init_state = make_initial_state(
-        spec_text=spec_text,
-        build_dir=build_dir,
-        sample_inputs=args.sample,
-        root_element=args.root_element,
-        docs_dirs=merged_docs_dirs,
-        test_data_dirs=merged_test_data_dirs,
-        test_data_roundtrip=test_data_roundtrip,
-        locked_tdml_paths=args.locked_tdml,
-        max_iterations=args.max_iterations,
-    )
-
-    config = build_run_config(
-        thread_id=run_id,
-        run_name=f"dfdl_author:{args.root_element or 'schema'}",
-        tags=["cli", builder_model_name],
-        metadata={
-            "run_id": run_id,
-            "build_dir": str(Path(build_dir).resolve()),
-            "root_element": args.root_element,
-            "builder_model": builder_model_name,
-            "critic_model": critic_model_name,
-            "skills": merged_skills,
-            "docs_dirs": merged_docs_dirs,
-            "test_data_dirs": merged_test_data_dirs,
-            "test_data_roundtrip": test_data_roundtrip,
-        },
-    )
-    result: dict[str, Any] = graph.invoke(init_state, config=config)
-
-    while "__interrupt__" in result and result["__interrupt__"]:
-        interrupt_obj = result["__interrupt__"][0]
-        payload = getattr(interrupt_obj, "value", interrupt_obj)
-        if args.non_interactive:
-            if isinstance(payload, dict) and payload.get("kind") == "budget_exceeded":
-                print(
-                    "[warn] Review artifact budget exceeded "
-                    f"(schema={payload.get('actual_schema_chars')}/{payload.get('review_max_schema_chars')}, "
-                    f"tdml={payload.get('actual_tdml_chars')}/{payload.get('review_max_tdml_chars')}); "
-                    "continuing with truncated excerpts in --non-interactive mode.",
-                    file=sys.stderr,
+        if args.resume:
+            resolved_thread_id = args.thread_id or checkpointer.get_latest_thread_id()
+            if not resolved_thread_id:
+                raise SystemExit(
+                    f"Error: checkpoint database {checkpoint_db} contains no saved threads."
                 )
-                decision: dict[str, Any] = {"action": "continue"}
-            elif isinstance(payload, dict) and payload.get("kind") == "spec_sample_conflict":
-                print(
-                    "[warn] Suspected spec-vs-sample conflict "
-                    f"(samples={payload.get('flagged_paths')}, "
-                    f"reason={payload.get('sample_mismatch_reason')}); "
-                    "continuing normal iteration in --non-interactive mode.",
-                    file=sys.stderr,
+            run_id = resolved_thread_id
+            print(
+                f"[info] Resuming checkpoint thread={run_id} from {checkpoint_db}",
+                file=sys.stderr,
+            )
+            config = build_run_config(
+                thread_id=run_id,
+                run_name=f"dfdl_author:{args.root_element or 'resume'}",
+                tags=["cli", "resume", builder_model_name],
+                metadata={
+                    "run_id": run_id,
+                    "build_dir": str(Path(build_dir).resolve()),
+                    "resumed": True,
+                },
+            )
+            snapshot = graph.get_state(config)
+            pending_payload: Any = None
+            for task in getattr(snapshot, "tasks", ()) or ():
+                interrupts = getattr(task, "interrupts", ()) or ()
+                if interrupts:
+                    pending_payload = getattr(interrupts[0], "value", interrupts[0])
+                    break
+            if pending_payload is not None:
+                decision = (
+                    _resolve_non_interactive_decision(pending_payload)
+                    if args.non_interactive
+                    else _prompt_hitl_decision(pending_payload)
                 )
-                decision = {"action": "retry"}
+                result: dict[str, Any] = graph.invoke(Command(resume=decision), config=config)
+            elif getattr(snapshot, "next", ()):
+                result = graph.invoke(None, config=config)
             else:
-                decision = {"action": "abort"}
+                print(
+                    f"[info] Thread {run_id} is already at a terminal state.",
+                    file=sys.stderr,
+                )
+                result = dict(getattr(snapshot, "values", {}) or {})
         else:
-            decision = _prompt_hitl_decision(payload)
-        result = graph.invoke(Command(resume=decision), config=config)
+            spec_text = (
+                args.spec_file.read_text(encoding="utf-8") if args.spec_file else args.spec
+            )
+            init_state = make_initial_state(
+                spec_text=spec_text,
+                build_dir=build_dir,
+                sample_inputs=args.sample,
+                root_element=args.root_element,
+                docs_dirs=merged_docs_dirs,
+                test_data_dirs=merged_test_data_dirs,
+                test_data_roundtrip=test_data_roundtrip,
+                locked_tdml_paths=args.locked_tdml,
+                max_iterations=args.max_iterations,
+            )
+            config = build_run_config(
+                thread_id=run_id,
+                run_name=f"dfdl_author:{args.root_element or 'schema'}",
+                tags=["cli", builder_model_name],
+                metadata={
+                    "run_id": run_id,
+                    "build_dir": str(Path(build_dir).resolve()),
+                    "root_element": args.root_element,
+                    "builder_model": builder_model_name,
+                    "critic_model": critic_model_name,
+                    "max_build_model_calls": max_build_calls,
+                    "skills": merged_skills,
+                    "docs_dirs": merged_docs_dirs,
+                    "test_data_dirs": merged_test_data_dirs,
+                    "test_data_roundtrip": test_data_roundtrip,
+                },
+            )
+            result = graph.invoke(init_state, config=config)
 
+        while "__interrupt__" in result and result["__interrupt__"]:
+            interrupt_obj = result["__interrupt__"][0]
+            payload = getattr(interrupt_obj, "value", interrupt_obj)
+            if args.non_interactive:
+                decision = _resolve_non_interactive_decision(payload)
+            else:
+                decision = _prompt_hitl_decision(payload)
+            result = graph.invoke(Command(resume=decision), config=config)
+
+    status = result.get("status")
     summary = {
-        "status": result.get("status"),
+        "status": status,
+        "thread_id": run_id,
         "iteration": result.get("iteration"),
         "build_dir": result.get("build_dir"),
         "schema_path": result.get("schema_path"),
         "tdml_path": result.get("tdml_path"),
+        "automated_checks_passed": bool(result.get("automated_checks_passed", status == "approved")),
+        "human_override": bool(result.get("human_override", status == "approved_with_override")),
+        "override_reason": result.get("override_reason"),
+        "ignored_sample_paths": result.get("ignored_sample_paths", []),
         "skills_loaded": merged_skills,
         "docs_dirs": merged_docs_dirs,
         "test_data_dirs": merged_test_data_dirs,
@@ -550,7 +646,11 @@ def main(argv: list[str] | None = None) -> int:
         "langsmith_project": settings.langsmith_project if settings.langsmith_tracing else None,
     }
     print(json.dumps(summary, indent=2))
-    return 0 if result.get("status") == "approved" else 1
+    if status == "approved":
+        return 0
+    if status == "approved_with_override":
+        return 2
+    return 1
 
 
 if __name__ == "__main__":
